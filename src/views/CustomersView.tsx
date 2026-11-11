@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { useApp } from '../context/AppContext';
 import { Customer } from '../types';
 import { PaginationControls } from '../components/PaginationControls';
@@ -6,6 +6,7 @@ import { SyncCustomerPricesButton } from '../components/SyncCustomerPricesButton
 import { InlineNotice } from '../components/InlineNotice';
 import { formatRupiah, formatDateTime } from '../utils/formatters';
 import { transactionItemBaseDisplayLabel, transactionItemDisplayLabel, transactionItemSalePrice } from '../utils/unitConversion';
+import { getTransactionPage, type TransactionPage } from '../services/api';
 import {
   Users,
   Search,
@@ -26,7 +27,6 @@ export const CustomersView: React.FC = () => {
     addCustomer,
     updateCustomer,
     deleteCustomer,
-    transactions,
     medicines,
     currentUser,
   } = useApp();
@@ -42,9 +42,33 @@ export const CustomersView: React.FC = () => {
   const [editingCustomer, setEditingCustomer] = useState<Customer | null>(null);
   const [deletingCustomer, setDeletingCustomer] = useState<Customer | null>(null);
   const [alertMessage, setAlertMessage] = useState<string | null>(null);
+  const [isSaving, setIsSaving] = useState(false);
+  const saveLockRef = useRef(false);
 
   // Detail / Transaction History Modal
   const [selectedCustForHistory, setSelectedCustForHistory] = useState<Customer | null>(null);
+  const [historyPage, setHistoryPage] = useState(1);
+  const [historyData, setHistoryData] = useState<TransactionPage | null>(null);
+  const [historyError, setHistoryError] = useState<string | null>(null);
+  const HISTORY_ITEMS_PER_PAGE = 10;
+
+  useEffect(() => {
+    setHistoryPage(1);
+  }, [selectedCustForHistory?.id]);
+
+  useEffect(() => {
+    if (!selectedCustForHistory) {
+      setHistoryData(null);
+      return;
+    }
+    let active = true;
+    setHistoryData(null);
+    setHistoryError(null);
+    getTransactionPage({ customerId: selectedCustForHistory.id, page: historyPage, pageSize: HISTORY_ITEMS_PER_PAGE })
+      .then(data => { if (active) setHistoryData(data); })
+      .catch(error => { if (active) setHistoryError(error instanceof Error ? error.message : String(error)); });
+    return () => { active = false; };
+  }, [selectedCustForHistory?.id, historyPage]);
 
   // Form states
   const [name, setName] = useState('');
@@ -72,31 +96,26 @@ export const CustomersView: React.FC = () => {
     setIsFormOpen(true);
   };
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (saveLockRef.current) return;
     if (!name.trim() || !phone.trim()) {
       setAlertMessage('Mohon isi nama dan nomor HP pelanggan.');
       return;
     }
     setAlertMessage(null);
-
-    if (editingCustomer) {
-      updateCustomer(editingCustomer.id, {
-        name,
-        phone,
-        address,
-        status,
-      });
-    } else {
-      addCustomer({
-        name,
-        phone,
-        address,
-        status,
-      });
+    saveLockRef.current = true;
+    setIsSaving(true);
+    try {
+      if (editingCustomer) await updateCustomer(editingCustomer.id, { name, phone, address, status });
+      else await addCustomer({ name, phone, address, status });
+      setIsFormOpen(false);
+    } catch (error) {
+      setAlertMessage(`Gagal menyimpan customer: ${error instanceof Error ? error.message : String(error)}`);
+    } finally {
+      saveLockRef.current = false;
+      setIsSaving(false);
     }
-
-    setIsFormOpen(false);
   };
 
   const handleDelete = (cust: Customer) => {
@@ -386,6 +405,7 @@ export const CustomersView: React.FC = () => {
                 </h3>
                 <button
                   onClick={() => setIsFormOpen(false)}
+                  disabled={isSaving}
                   className="text-slate-400 hover:text-white p-1 rounded-lg"
                 >
                   <X className="w-5 h-5" />
@@ -393,7 +413,7 @@ export const CustomersView: React.FC = () => {
               </div>
 
               <form onSubmit={handleSubmit} className="flex flex-col flex-1 min-h-0 overflow-hidden">
-                <div className="p-6 space-y-4 text-xs overflow-y-auto flex-1">
+                <fieldset disabled={isSaving} className="min-w-0 border-0 p-6 m-0 space-y-4 text-xs overflow-y-auto flex-1">
                   {alertMessage && (
                     <InlineNotice
                       message={alertMessage}
@@ -446,21 +466,24 @@ export const CustomersView: React.FC = () => {
                       <option value="Nonaktif">Nonaktif</option>
                     </select>
                   </div>
-                </div>
+                </fieldset>
 
                 <div className="p-4 bg-slate-50 border-t border-slate-100 flex items-center justify-end gap-3 shrink-0">
                   <button
                     type="button"
                     onClick={() => setIsFormOpen(false)}
+                    disabled={isSaving}
                     className="px-4 py-2 rounded-xl border border-slate-200 text-slate-700 font-semibold hover:bg-slate-100 bg-white"
                   >
                     Batal
                   </button>
                   <button
                     type="submit"
-                    className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-semibold shadow-xs"
+                    disabled={isSaving}
+                    aria-busy={isSaving}
+                    className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white font-semibold shadow-xs"
                   >
-                    Simpan Data Member
+                    {isSaving ? 'Menyimpan...' : 'Simpan Data Member'}
                   </button>
                 </div>
               </form>
@@ -490,15 +513,16 @@ export const CustomersView: React.FC = () => {
             </div>
 
             <div className="p-6 max-h-[60vh] overflow-y-auto">
-              {transactions.filter(t => t.customerId === selectedCustForHistory.id).length === 0 ? (
+              {historyError && <InlineNotice message={`Gagal memuat riwayat member: ${historyError}`} />}
+              {!historyData && !historyError ? (
+                <p role="status" className="text-center text-slate-400 py-6 text-xs">Memuat riwayat belanja...</p>
+              ) : historyData?.total === 0 ? (
                 <p className="text-center text-slate-400 py-6 text-xs">
                   Belum ada transaksi belanja untuk member ini.
                 </p>
               ) : (
                 <div className="space-y-3">
-                  {transactions
-                    .filter(t => t.customerId === selectedCustForHistory.id)
-                    .map(trx => (
+                  {(historyData?.rows ?? []).map(trx => (
                       <div
                         key={trx.id}
                         className="p-3.5 rounded-xl border border-slate-200 bg-slate-50/50 text-xs space-y-2"
@@ -527,6 +551,14 @@ export const CustomersView: React.FC = () => {
                 </div>
               )}
             </div>
+
+            {historyData && <PaginationControls
+              currentPage={historyPage}
+              totalPages={Math.ceil(historyData.total / HISTORY_ITEMS_PER_PAGE)}
+              onPageChange={setHistoryPage}
+              totalItems={historyData.total}
+              itemsPerPage={HISTORY_ITEMS_PER_PAGE}
+            />}
 
             <div className="p-4 bg-slate-50 border-t border-slate-100 flex items-center justify-between text-xs">
               <div>

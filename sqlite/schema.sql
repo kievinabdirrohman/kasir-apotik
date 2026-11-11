@@ -88,7 +88,8 @@ CREATE TABLE medicines (
   purchase_price_inc_ppn REAL DEFAULT 0,
   price_non_ppn REAL DEFAULT 0,
   price_inc_ppn REAL DEFAULT 0,
-  updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+  updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  revision INTEGER NOT NULL DEFAULT 1
 );
 
 -- ------------------------------------------------------------
@@ -160,6 +161,7 @@ CREATE TABLE transactions (
   dpp_amount REAL DEFAULT 0,
   ppn_amount REAL DEFAULT 0,
   is_ppn_included INTEGER DEFAULT 1,
+  operation_id TEXT,
   FOREIGN KEY (customer_id) REFERENCES customers(id) ON DELETE SET NULL,
   FOREIGN KEY (doctor_id) REFERENCES doctors(id) ON DELETE SET NULL
 );
@@ -229,8 +231,41 @@ CREATE TABLE stock_history (
   input_qty INTEGER,
   input_multiplier INTEGER,
   updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  operation_id TEXT,
+  transaction_id TEXT,
+  actor_user_id TEXT,
+  reversal_of TEXT,
   FOREIGN KEY (medicine_id) REFERENCES medicines(id) ON DELETE CASCADE
 );
+
+CREATE TABLE inventory_operations (
+  id TEXT PRIMARY KEY,
+  kind TEXT NOT NULL,
+  actor_user_id TEXT NOT NULL,
+  payload_hash TEXT NOT NULL,
+  reference TEXT,
+  committed_at TEXT NOT NULL,
+  result_json TEXT NOT NULL,
+  FOREIGN KEY (actor_user_id) REFERENCES users(id) ON DELETE RESTRICT
+);
+
+CREATE TABLE auth_sessions (
+  token_hash TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+);
+
+CREATE TABLE transaction_counters (
+  day TEXT PRIMARY KEY,
+  last_number INTEGER NOT NULL CHECK (last_number >= 0)
+);
+
+CREATE INDEX IF NOT EXISTS idx_stock_history_updated ON stock_history(updated_at DESC, date DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_stock_history_medicine ON stock_history(medicine_id, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_transactions_date ON transactions(date DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_auth_sessions_expiry ON auth_sessions(expires_at);
 
 -- ------------------------------------------------------------
 -- 9. TABLE: cash_flows (Arus Kas Masuk & Keluar Non-Penjualan)
@@ -337,10 +372,17 @@ CREATE INDEX IF NOT EXISTS idx_medicines_category ON medicines(category);
 CREATE INDEX IF NOT EXISTS idx_medicines_expired ON medicines(expired_date);
 CREATE INDEX IF NOT EXISTS idx_transactions_trx_no ON transactions(trx_no);
 CREATE INDEX IF NOT EXISTS idx_transactions_date ON transactions(date);
+CREATE INDEX IF NOT EXISTS idx_transactions_customer_date ON transactions(customer_id,date DESC,id DESC);
+CREATE INDEX IF NOT EXISTS idx_transactions_doctor_date ON transactions(doctor_id,date DESC,id DESC);
+CREATE INDEX IF NOT EXISTS idx_transactions_status_wib_date ON transactions(status,date(date,'+7 hours'),date DESC,id DESC);
 CREATE INDEX IF NOT EXISTS idx_transactions_tax_type ON transactions(tax_type);
 CREATE INDEX IF NOT EXISTS idx_transaction_items_trx ON transaction_items(transaction_id);
+CREATE INDEX IF NOT EXISTS idx_transaction_items_medicine ON transaction_items(medicine_id,transaction_id);
 CREATE INDEX IF NOT EXISTS idx_stock_history_med ON stock_history(medicine_id);
+CREATE INDEX IF NOT EXISTS idx_stock_history_type_updated ON stock_history(type,updated_at DESC,date DESC,id DESC);
+CREATE INDEX IF NOT EXISTS idx_stock_history_wib_date ON stock_history(date(date,'+7 hours'),updated_at DESC,id DESC);
 CREATE INDEX IF NOT EXISTS idx_cash_flows_date ON cash_flows(date);
+CREATE INDEX IF NOT EXISTS idx_cash_flows_wib_date ON cash_flows(date(date,'+7 hours'),date DESC,id DESC);
 CREATE INDEX IF NOT EXISTS idx_mcp_medicine ON medicine_customer_prices(medicine_id);
 CREATE INDEX IF NOT EXISTS idx_mcp_customer ON medicine_customer_prices(customer_id);
 CREATE INDEX IF NOT EXISTS idx_medicine_units_medicine ON medicine_units(medicine_id);

@@ -1,16 +1,14 @@
-import React, { createContext, useContext, useState, useEffect, ReactNode, startTransition } from 'react';
+import React, { createContext, useContext, useState, useEffect, ReactNode } from 'react';
 import {
   Medicine,
   Customer,
   Doctor,
   User,
   Transaction,
-  StockHistory,
   PharmacySettings,
   ActiveTab,
   TransactionItem,
   CashFlow,
-  MedicineCustomerPrice,
 } from '../types';
 import {
   initialUsers,
@@ -21,12 +19,19 @@ import { validatePasswordStrength } from '../utils/authUtils';
 import { transactionItemCost } from '../utils/unitConversion';
 import {
   initializeApp,
-  resetData,
-  getMedicines,
-  getStockHistory,
-  addStockHistory,
   createTransaction as apiCreateTransaction,
   cancelTransaction as apiCancelTransaction,
+  receiveInventory,
+  adjustInventory,
+  getAuthStatus,
+  loginUser,
+  bootstrapAdmin as apiBootstrapAdmin,
+  getCurrentUser,
+  logoutUser,
+  setAuthSession,
+  clearAuthSession,
+  updateProfileApi,
+  resumePendingInventoryOperations,
   addMedicine as apiAddMedicine,
   updateMedicine as apiUpdateMedicine,
   deleteMedicine as apiDeleteMedicine,
@@ -42,11 +47,8 @@ import {
   updateSettings as apiUpdateSettings,
   addCashFlow as apiAddCashFlow,
   deleteCashFlow as apiDeleteCashFlow,
-  getMedicineCustomerPrices,
   syncCustomerPrices as apiSyncCustomerPrices,
   type CustomerPriceSyncSummary,
-  addMedicineCustomerPrice as apiAddMedicineCustomerPrice,
-  deleteMedicineCustomerPrice as apiDeleteMedicineCustomerPrice,
 } from '../services/api';
 
 interface AppContextType {
@@ -58,7 +60,9 @@ interface AppContextType {
   users: User[];
 
   // Auth Actions
-  login: (username: string, password: string) => { success: boolean; message: string; user?: User };
+  login: (username: string, password: string) => Promise<{ success: boolean; message: string; user?: User }>;
+  bootstrapAdmin: (name: string, username: string, password: string) => Promise<{ success: boolean; message: string; user?: User }>;
+  needsBootstrap: boolean;
   logout: () => void;
   updateProfile: (data: {
     name: string;
@@ -66,17 +70,14 @@ interface AppContextType {
     phone?: string;
     currentPassword?: string;
     newPassword?: string;
-  }) => { success: boolean; message: string };
+  }) => Promise<{ success: boolean; message: string }>;
 
   // Core Data
   medicines: Medicine[];
   customers: Customer[];
   doctors: Doctor[];
-  transactions: Transaction[];
-  stockHistory: StockHistory[];
   settings: PharmacySettings;
   cashFlows: CashFlow[];
-  medicineCustomerPrices: MedicineCustomerPrice[];
 
   // CashFlow Actions
   addCashFlow: (cashFlow: Omit<CashFlow, 'id' | 'date' | 'recordedBy'>) => Promise<void>;
@@ -88,10 +89,6 @@ interface AppContextType {
   deleteMedicine: (id: string) => Promise<void>;
   restoreMedicine: (id: string) => Promise<void>;
 
-  // Medicine Customer Prices
-  addMedicineCustomerPrice: (p: Omit<MedicineCustomerPrice, 'id'>) => Promise<MedicineCustomerPrice>;
-  deleteMedicineCustomerPrice: (id: string) => Promise<void>;
-  getCustomerPricesForMedicine: (medicineId: string) => MedicineCustomerPrice[];
   syncCustomerPrices: () => Promise<CustomerPriceSyncSummary>;
 
   // Stock In & Adjustment Actions
@@ -106,11 +103,18 @@ interface AppContextType {
       ppnAmount?: number;
       marginPct?: number;
       noBatch?: string;
+      inputUnitId?: string;
+      inputUnit?: string;
+      inputQty?: number;
+      inputMultiplier?: number;
       updateMedicineMaster?: boolean;
+      masterPatch?: Partial<Medicine>;
+      supplier?: string;
+      invoiceNo?: string;
     }
   ) => Promise<void>;
   adjustStock: (medicineId: string, newStock: number, note: string, noBatch?: string) => Promise<void>;
-  bulkAdjustStock: (adjustments: { medicineId: string; newStock: number; note: string; noBatch?: string }[]) => Promise<void>;
+  bulkAdjustStock: (adjustments: { medicineId: string; newStock: number; note: string; noBatch?: string; expectedRevision?: number }[]) => Promise<void>;
   bulkAddStock: (
     items: {
       medicineId: string;
@@ -122,7 +126,10 @@ interface AppContextType {
       ppnAmount?: number;
       marginPct?: number;
       updateMedicineMaster?: boolean;
-    }[]
+      supplier?: string;
+      invoiceNo?: string;
+    }[],
+    reference?: { supplier: string; invoiceNo: string }
   ) => Promise<void>;
 
   // Customer Actions
@@ -160,7 +167,6 @@ interface AppContextType {
   updateUser: (id: string, user: Partial<User>) => Promise<{ success: boolean; message: string }>;
   deleteUser: (id: string) => Promise<{ success: boolean; message: string }>;
   updateSettings: (newSettings: Partial<PharmacySettings>) => Promise<void>;
-  resetToDefaultData: () => Promise<void>;
 
   // Computed Alert Counters
   lowStockCount: number;
@@ -201,37 +207,30 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
   const [users, setUsers] = useState<User[]>(initialUsers);
 
-  const [currentUser, setCurrentUser] = useState<User | null>(() => {
-    const active = sessionStorage.getItem('apotek_active_user');
-    if (!active) return null;
-    try {
-      return JSON.parse(active) as User;
-    } catch {
-      return null;
-    }
-  });
+  const [currentUser, setCurrentUser] = useState<User | null>(null);
+  const [needsBootstrap, setNeedsBootstrap] = useState(false);
 
   const [settings, setSettings] = useState<PharmacySettings>(initialSettings);
 
   const [medicines, setMedicinesState] = useState<Medicine[]>([]);
   const setMedicines = (next: React.SetStateAction<Medicine[]>) => {
-    setMedicinesState(current => sortByUpdatedAt(typeof next === 'function' ? next(current) : next));
+    setMedicinesState(current => {
+      const incoming = typeof next === 'function' ? next(current) : next;
+      const previous = new Map<string, Medicine>();
+      current.forEach(medicine => previous.set(medicine.id, medicine));
+      return sortByUpdatedAt(incoming.map(medicine => {
+        const old = previous.get(medicine.id);
+        return old && Number(old.revision ?? 0) > Number(medicine.revision ?? 0) ? old : medicine;
+      }));
+    });
   };
 
   const [customers, setCustomers] = useState<Customer[]>([]);
 
   const [doctors, setDoctors] = useState<Doctor[]>([]);
 
-  const [transactions, setTransactions] = useState<Transaction[]>([]);
-
-  const [stockHistory, setStockHistoryState] = useState<StockHistory[]>([]);
-  const setStockHistory = (next: React.SetStateAction<StockHistory[]>) => {
-    setStockHistoryState(current => sortByUpdatedAt(typeof next === 'function' ? next(current) : next));
-  };
-
   const [cashFlows, setCashFlows] = useState<CashFlow[]>([]);
 
-  const [medicineCustomerPrices, setMedicineCustomerPrices] = useState<MedicineCustomerPrice[]>([]);
 
   const [isLoading, setIsLoading] = useState<boolean>(true);
   const [apiError, setApiError] = useState<string | null>(null);
@@ -239,57 +238,57 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
   const [lastTransaction, setLastTransaction] = useState<Transaction | null>(null);
   const [isReceiptModalOpen, setIsReceiptModalOpen] = useState<boolean>(false);
 
-  // API init on mount — load all collections from SQLite server
+  const applyInventoryResult = (
+    result: { movements?: Array<{ medicineId: string; newStock: number; revision?: number }> },
+    masterPatches: Map<string, Partial<Medicine>> = new Map(),
+  ) => {
+    const movements = result.movements ?? [];
+    if (movements.length) {
+      setMedicines(prev => {
+        const changes = new Map(movements.map(movement => [movement.medicineId, movement]));
+        return prev.map(medicine => {
+          const movement = changes.get(medicine.id);
+          if (!movement || Number(medicine.revision ?? 0) > Number(movement.revision ?? Number.MAX_SAFE_INTEGER)) return medicine;
+          return { ...medicine, ...masterPatches.get(medicine.id), stock: movement.newStock, revision: movement.revision ?? medicine.revision };
+        });
+      });
+    }
+  };
+
+  const loadAuthenticatedData = async () => {
+    await resumePendingInventoryOperations();
+    const data = await initializeApp();
+    setMedicines(data.medicines);
+    setCustomers(data.customers);
+    setDoctors(data.doctors);
+    setUsers(data.users);
+    setCashFlows(data.cashFlows);
+    setSettings(data.settings.name ? data.settings : initialSettings);
+  };
+
   useEffect(() => {
     async function init() {
       try {
-        const data = await initializeApp();
-        if (
-          data.medicines.length === 0 &&
-          data.users.length === 0 &&
-          localStorage.getItem('apotek_migrated_to_sqlite') !== 'true'
-        ) {
-          // Empty DB and not yet seeded — load initial data
-          const { initialMedicines, initialCustomers, initialDoctors, initialTransactions, initialStockHistory } = await import('../data/initialData');
-          await resetData({
-            settings: initialSettings,
-            users: initialUsers,
-            medicines: initialMedicines,
-            customers: initialCustomers,
-            doctors: initialDoctors,
-            transactions: initialTransactions,
-            stockHistory: initialStockHistory,
-            cashFlows: [],
-          });
-          const seeded = await initializeApp();
-          setMedicines(seeded.medicines);
-          setCustomers(seeded.customers);
-          setDoctors(seeded.doctors);
-          setUsers(seeded.users);
-          setTransactions(seeded.transactions);
-          setStockHistory(seeded.stockHistory);
-          setCashFlows(seeded.cashFlows);
-          setSettings(seeded.settings);
-          setMedicineCustomerPrices(seeded.medicineCustomerPrices);
-        } else {
-          setMedicines(data.medicines);
-          setCustomers(data.customers);
-          setDoctors(data.doctors);
-          setUsers(data.users);
-          setTransactions(data.transactions);
-          setStockHistory(data.stockHistory);
-          setCashFlows(data.cashFlows);
-          setSettings(data.settings);
-          setMedicineCustomerPrices(data.medicineCustomerPrices);
+        const status = await getAuthStatus();
+        setNeedsBootstrap(status.needsBootstrap);
+        if (sessionStorage.getItem('apotek_auth_token')) {
+          const session = await getCurrentUser();
+          setCurrentUser(session.user);
+          await loadAuthenticatedData();
         }
       } catch (err: unknown) {
-        setApiError(err instanceof Error ? err.message : String(err));
+        clearAuthSession();
+        setCurrentUser(null);
+        const status = err as { status?: number };
+        if (status.status !== 401) setApiError(err instanceof Error ? err.message : String(err));
       } finally {
         setIsLoading(false);
       }
     }
     init();
   }, []);
+
+
   // Computed Notification Counts
   const lowStockCount = medicines.filter(m => m.stock <= m.minStock && m.isActive).length;
   
@@ -327,30 +326,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
   const addMedicine = async (medData: Omit<Medicine, 'id'>): Promise<Medicine> => {
     const created = await apiAddMedicine(medData);
     setMedicines(prev => [created, ...prev]);
-    if (medData.units) setMedicineCustomerPrices(await getMedicineCustomerPrices());
-    // Record initial stock entry locally (no POST /api/stock_history endpoint)
-    if (medData.stock > 0) {
-      const historyItem: StockHistory = {
-        id: `sh-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
-        medicineId: created.id,
-        medicineCode: created.code,
-        medicineName: created.name,
-        type: 'masuk',
-        amount: medData.stock,
-        prevStock: 0,
-        newStock: medData.stock,
-        date: getWIBDateTimeString(),
-        note: `Stok awal ${created.itemType === 'non_obat' ? 'barang non-obat' : 'obat'} baru`,
-        user: currentUser?.name || 'Sistem',
-        taxType: (created.isPpnIncluded ?? true) && (created.ppnRate ?? 11) > 0 ? 'PPN' : 'NON_PPN',
-        purchasePrice: created.purchasePrice,
-        sellingPrice: created.price,
-        marginPct: created.marginPct,
-        bhpAmount: created.bhpAmount,
-        itemType: created.itemType || 'obat',
-      };
-      setStockHistory(prev => [historyItem, ...prev]);
-    }
+    applyInventoryResult(created as Medicine & { movements?: Array<{ medicineId: string; newStock: number; revision?: number }> });
     return created;
   };
 
@@ -360,101 +336,38 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     stockMutationNote?: string
   ): Promise<void> => {
     const target = medicines.find(m => m.id === id);
-    const prevStock = target?.stock ?? 0;
-    const isStockChanged =
-      updatedFields.stock !== undefined &&
-      target !== undefined &&
-      Number(updatedFields.stock) !== prevStock;
-
-    const updated = await apiUpdateMedicine(id, updatedFields);
+    if (!target) throw new Error('Barang tidak ditemukan');
+    const { stock, ...masterFields } = updatedFields;
+    const updatePayload = {
+      ...masterFields,
+      revision: target.revision ?? 1,
+      ...(stock === undefined || Number(stock) === target.stock ? {} : {
+        stockAdjustment: {
+          newStock: Number(stock),
+          note: stockMutationNote?.trim() || `Koreksi stok (${target.stock} → ${stock})`,
+        },
+      }),
+    };
+    const updated = await apiUpdateMedicine(id, updatePayload as Partial<Medicine>);
     setMedicines(prev => prev.map(m => (m.id === id ? updated : m)));
-    if (updatedFields.units) setMedicineCustomerPrices(await getMedicineCustomerPrices());
-
-    if (isStockChanged && target) {
-      const newStock = updated.stock !== undefined ? updated.stock : Number(updatedFields.stock);
-      const diff = newStock - prevStock;
-      const itType = updated.itemType || target.itemType || 'obat';
-      const isPpn =
-        (updated.isPpnIncluded ?? target.isPpnIncluded ?? true) &&
-        (updated.ppnRate ?? target.ppnRate ?? 11) > 0;
-
-      const historyItem: Omit<StockHistory, 'id'> = {
-        medicineId: target.id,
-        medicineCode: updated.code || target.code,
-        medicineName: updated.name || target.name,
-        type: 'penyesuaian',
-        amount: diff,
-        prevStock,
-        newStock,
-        date: getWIBDateTimeString(),
-        note:
-          stockMutationNote?.trim() ||
-          `Koreksi stok langsung via edit data ${itType === 'non_obat' ? 'barang non-obat' : 'obat'} (${prevStock} → ${newStock})`,
-        user: currentUser?.name || 'Sistem',
-        taxType: isPpn ? 'PPN' : 'NON_PPN',
-        purchasePrice: updated.purchasePrice ?? target.purchasePrice,
-        sellingPrice: updated.price ?? target.price,
-        marginPct: updated.marginPct ?? target.marginPct,
-        bhpAmount: updated.bhpAmount ?? target.bhpAmount,
-        noBatch: updated.noBatch ?? target.noBatch,
-        itemType: itType,
-      };
-
-      try {
-        const savedHistory = await addStockHistory(historyItem);
-        setStockHistory(prev => [savedHistory, ...prev]);
-      } catch (err) {
-        console.error('Failed to record stock history on updateMedicine:', err);
-      }
-    }
+    applyInventoryResult(updated as Medicine & { movements?: Array<{ medicineId: string; newStock: number; revision?: number }> });
   };
 
-  // Safe delete: server handles soft/hard delete logic; refresh for authoritative state
+  // The lightweight catalog is enough to reflect soft deletion in the master list.
   const deleteMedicine = async (id: string): Promise<void> => {
     await apiDeleteMedicine(id);
-    const fresh = await getMedicines();
-    setMedicines(fresh);
+    setMedicines(prev => prev.map(medicine => medicine.id === id ? { ...medicine, isActive: false } : medicine));
   };
 
   const restoreMedicine = async (id: string): Promise<void> => {
-    const updated = await apiUpdateMedicine(id, { isActive: true });
+    const target = medicines.find(m => m.id === id);
+    if (!target) throw new Error('Barang tidak ditemukan');
+    const updated = await apiUpdateMedicine(id, { isActive: true, revision: target.revision ?? 1 });
     setMedicines(prev => prev.map(m => m.id === id ? updated : m));
   };
 
-  // Medicine Customer Prices Actions
-  const addMedicineCustomerPrice = async (data: Omit<MedicineCustomerPrice, 'id'>): Promise<MedicineCustomerPrice> => {
-    const created = await apiAddMedicineCustomerPrice(data);
-    setMedicineCustomerPrices(prev => {
-      const existing = prev.find(p => p.medicineId === data.medicineId && p.customerId === data.customerId && p.unitId === data.unitId);
-      if (existing) {
-        return prev.map(p => p.id === existing.id ? created : p);
-      }
-      return [...prev, created];
-    });
-    return created;
-  };
-
-  const deleteMedicineCustomerPrice = async (id: string): Promise<void> => {
-    await apiDeleteMedicineCustomerPrice(id);
-    setMedicineCustomerPrices(prev => prev.filter(p => p.id !== id));
-  };
-
-  const getCustomerPricesForMedicine = (medicineId: string): MedicineCustomerPrice[] => {
-    return medicineCustomerPrices.filter(p => p.medicineId === medicineId);
-  };
-
   const syncCustomerPrices = async (): Promise<CustomerPriceSyncSummary> => {
-    const summary = await apiSyncCustomerPrices();
-    try {
-      const [freshMedicines, freshCustomerPrices] = await Promise.all([getMedicines(), getMedicineCustomerPrices()]);
-      startTransition(() => {
-        setMedicines(freshMedicines);
-        setMedicineCustomerPrices(freshCustomerPrices);
-      });
-    } catch (refreshError) {
-      console.error('Sinkronisasi harga berhasil, tetapi refresh harga customer gagal:', refreshError);
-    }
-    return summary;
+    return apiSyncCustomerPrices();
   };
 
   // Stock Actions
@@ -475,168 +388,60 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       inputQty?: number;
       inputMultiplier?: number;
       updateMedicineMaster?: boolean;
+      masterPatch?: Partial<Medicine>;
+      supplier?: string;
+      invoiceNo?: string;
     }
   ): Promise<void> => {
     const target = medicines.find(m => m.id === medicineId);
-    if (!target) return;
-
-    const prevStock = target.stock;
-    const newStock = prevStock + amount;
-
-    const updateData: Partial<Medicine> = { stock: newStock };
-    if (details?.noBatch) {
-      updateData.noBatch = details.noBatch;
+    if (!target) throw new Error('Barang tidak ditemukan');
+    const purchase = details?.purchasePrice === undefined ? target.purchasePrice ?? 0 : details.purchasePrice * (details.inputMultiplier || 1);
+    const sell = details?.sellingPrice ?? target.price;
+    const allowMasterUpdate = details?.updateMedicineMaster && currentUser?.role === 'admin';
+    const masterPatch: Partial<Medicine> = allowMasterUpdate ? {
+      purchasePrice: purchase, bhpAmount: details.bhpAmount ?? target.bhpAmount,
+      marginPct: details.marginPct ?? target.marginPct, price: sell,
+      noBatch: details.noBatch ?? target.noBatch,
+    } : {};
+    if (allowMasterUpdate && details?.masterPatch) Object.assign(masterPatch, details.masterPatch);
+    if (allowMasterUpdate && details.taxType && !details.masterPatch) {
+      const ppn = details.taxType === 'PPN';
+      Object.assign(masterPatch, {
+        isPpnIncluded: ppn, ppnRate: ppn ? 11 : 0,
+        purchasePriceIncPpn: ppn ? purchase : Math.round(purchase * 1.11),
+        purchasePriceNonPpn: ppn ? Math.round(purchase / 1.11) : purchase,
+        priceIncPpn: ppn ? sell : Math.round(sell * 1.11),
+        priceNonPpn: ppn ? Math.round(sell / 1.11) : sell,
+      });
     }
-    if (details?.updateMedicineMaster) {
-      if (details.purchasePrice !== undefined && details.purchasePrice >= 0) {
-        updateData.purchasePrice = details.inputMultiplier
-          ? details.purchasePrice * details.inputMultiplier
-          : details.purchasePrice;
-      }
-      if (details.bhpAmount !== undefined && details.bhpAmount >= 0) updateData.bhpAmount = details.bhpAmount;
-      if (details.marginPct !== undefined) updateData.marginPct = details.marginPct;
-      if (details.sellingPrice !== undefined && details.sellingPrice > 0) updateData.price = details.sellingPrice;
-      if (details.taxType) {
-        const isPpn = details.taxType === 'PPN';
-        updateData.isPpnIncluded = isPpn;
-        updateData.ppnRate = isPpn ? 11 : 0;
-
-        const purchase = details.purchasePrice !== undefined
-          ? details.purchasePrice * (details.inputMultiplier || 1)
-          : (target.purchasePrice ?? 0);
-        const sell = details.sellingPrice ?? target.price ?? 0;
-
-        if (isPpn) {
-          updateData.purchasePriceIncPpn = purchase;
-          updateData.purchasePriceNonPpn = Math.round(purchase / 1.11);
-          updateData.priceIncPpn = sell;
-          updateData.priceNonPpn = Math.round(sell / 1.11);
-        } else {
-          updateData.purchasePriceNonPpn = purchase;
-          updateData.purchasePriceIncPpn = Math.round(purchase * 1.11);
-          updateData.priceNonPpn = sell;
-          updateData.priceIncPpn = Math.round(sell * 1.11);
-        }
-      }
-    }
-
-    try {
-      const updated = await apiUpdateMedicine(medicineId, updateData);
-      setMedicines(prev => prev.map(m => m.id === medicineId ? updated : m));
-
-      const historyItem: Omit<StockHistory, 'id'> = {
-        medicineId: target.id,
-        medicineCode: target.code,
-        medicineName: target.name,
-        type: 'masuk',
-        amount,
-        prevStock,
-        newStock,
-        date: getWIBDateTimeString(),
-        note: note || 'Stok masuk manual',
-        user: currentUser?.name || 'Sistem',
-        taxType: details?.taxType,
-        purchasePrice: details?.purchasePrice,
-        sellingPrice: details?.sellingPrice,
-        ppnAmount: details?.ppnAmount,
-        marginPct: details?.marginPct,
-        bhpAmount: details?.bhpAmount,
-        noBatch: details?.noBatch ?? target.noBatch,
-        inputUnitId: details?.inputUnitId,
-        inputUnit: details?.inputUnit,
-        inputQty: details?.inputQty,
-        inputMultiplier: details?.inputMultiplier,
-        itemType: target.itemType || 'obat',
-      };
-      const saved = await addStockHistory(historyItem);
-      setStockHistory(prev => [saved, ...prev]);
-    } catch (err) {
-      console.error('addStock failed:', err);
-    }
+    const result = await receiveInventory([{
+      medicineId, amount, note: note || 'Stok masuk manual', taxType: details?.taxType,
+      purchasePrice: details?.purchasePrice, sellingPrice: details?.sellingPrice, ppnAmount: details?.ppnAmount,
+      marginPct: details?.marginPct, bhpAmount: details?.bhpAmount, noBatch: details?.noBatch,
+      inputUnitId: details?.inputUnitId, inputQty: details?.inputQty, inputMultiplier: details?.inputMultiplier,
+      ...(Object.keys(masterPatch).length ? { masterPatch, expectedRevision: target.revision ?? 1 } : {}),
+    }], `receipt:${medicineId}`, details?.supplier || details?.invoiceNo ? { supplier: details.supplier || '', invoiceNo: details.invoiceNo || '' } : undefined);
+    const masterPatches = new Map<string, Partial<Medicine>>();
+    if (Object.keys(masterPatch).length) masterPatches.set(medicineId, masterPatch);
+    applyInventoryResult(result, masterPatches);
   };
 
   const adjustStock = async (medicineId: string, newStock: number, note: string, noBatch?: string): Promise<void> => {
     const target = medicines.find(m => m.id === medicineId);
-    if (!target) return;
-
-    const prevStock = target.stock;
-    const diff = newStock - prevStock;
-
-    try {
-      const updateData: Partial<Medicine> = { stock: newStock };
-      if (noBatch) updateData.noBatch = noBatch;
-      const updated = await apiUpdateMedicine(medicineId, updateData);
-      setMedicines(prev => prev.map(m => m.id === medicineId ? updated : m));
-
-      const isPpn = (target.isPpnIncluded ?? true) && (target.ppnRate ?? 11) > 0;
-      const historyItem: Omit<StockHistory, 'id'> = {
-        medicineId: target.id,
-        medicineCode: target.code,
-        medicineName: target.name,
-        type: 'penyesuaian',
-        amount: diff,
-        prevStock,
-        newStock,
-        date: getWIBDateTimeString(),
-        note: note || 'Penyesuaian stok opnam',
-        user: currentUser?.name || 'Sistem',
-        taxType: isPpn ? 'PPN' : 'NON_PPN',
-        purchasePrice: target.purchasePrice,
-        sellingPrice: target.price,
-        noBatch: noBatch ?? target.noBatch,
-      };
-      const saved = await addStockHistory(historyItem);
-      setStockHistory(prev => [saved, ...prev]);
-    } catch (err) {
-      console.error('adjustStock failed:', err);
-    }
+    if (!target) throw new Error('Barang tidak ditemukan');
+    const result = await adjustInventory([{ medicineId, newStock, expectedRevision: target.revision ?? 1, note, noBatch }], `adjustment:${medicineId}`);
+    applyInventoryResult(result);
   };
 
-  const bulkAdjustStock = async (adjustments: { medicineId: string; newStock: number; note: string; noBatch?: string }[]): Promise<void> => {
+  const bulkAdjustStock = async (adjustments: { medicineId: string; newStock: number; note: string; noBatch?: string; expectedRevision?: number }[]): Promise<void> => {
     if (adjustments.length === 0) return;
-
-    const dateStr = getWIBDateTimeString();
-    const newHistoryItems: StockHistory[] = [];
-
-    for (const adj of adjustments) {
-      const m = medicines.find(med => med.id === adj.medicineId);
-      if (!m) continue;
-      try {
-        const updateData: Partial<Medicine> = { stock: adj.newStock };
-        if (adj.noBatch) updateData.noBatch = adj.noBatch;
-        const updated = await apiUpdateMedicine(adj.medicineId, updateData);
-        const prevStock = m.stock;
-        const diff = adj.newStock - prevStock;
-        const isPpn = (m.isPpnIncluded ?? true) && (m.ppnRate ?? 11) > 0;
-
-        setMedicines(prev => prev.map(med => med.id === adj.medicineId ? updated : med));
-
-        const historyData: Omit<StockHistory, 'id'> = {
-          medicineId: m.id,
-          medicineCode: m.code,
-          medicineName: m.name,
-          type: 'penyesuaian',
-          amount: diff,
-          prevStock,
-          newStock: adj.newStock,
-          date: dateStr,
-          note: adj.note || 'Penyesuaian stok opnam bulk',
-          user: currentUser?.name || 'Sistem',
-          taxType: isPpn ? 'PPN' : 'NON_PPN',
-          purchasePrice: m.purchasePrice,
-          sellingPrice: m.price,
-          noBatch: adj.noBatch ?? m.noBatch,
-        };
-        const saved = await addStockHistory(historyData);
-        newHistoryItems.push(saved);
-      } catch (err) {
-        console.error(`bulkAdjustStock failed for ${adj.medicineId}:`, err);
-      }
-    }
-
-    if (newHistoryItems.length > 0) {
-      setStockHistory(prev => [...newHistoryItems, ...prev]);
-    }
+    const payload = adjustments.map(adjustment => {
+      const medicine = medicines.find(item => item.id === adjustment.medicineId);
+      if (!medicine) throw new Error(`Barang ${adjustment.medicineId} tidak ditemukan`);
+      return { ...adjustment, expectedRevision: adjustment.expectedRevision ?? medicine.revision ?? 1 };
+    });
+    const result = await adjustInventory(payload, 'adjustment-bulk');
+    applyInventoryResult(result);
   };
 
   const bulkAddStock = async (
@@ -652,85 +457,32 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       marginPct?: number;
       noBatch?: string;
       updateMedicineMaster?: boolean;
-    }[]
+      supplier?: string;
+      invoiceNo?: string;
+    }[],
+    reference?: { supplier: string; invoiceNo: string }
   ): Promise<void> => {
     if (items.length === 0) return;
-
-    const dateStr = new Date().toISOString().replace('T', ' ').substring(0, 19);
-    const newHistoryItems: StockHistory[] = [];
-
-    for (const it of items) {
-      const target = medicines.find(m => m.id === it.medicineId);
-      if (!target) continue;
-
-      const prevStock = target.stock;
-      const newStock = prevStock + it.amount;
-
-      const updateData: Partial<Medicine> = { stock: newStock };
-      if (it.noBatch) {
-        updateData.noBatch = it.noBatch;
-      }
-      if (it.updateMedicineMaster) {
-        if (it.purchasePrice !== undefined && it.purchasePrice >= 0) updateData.purchasePrice = it.purchasePrice;
-        if (it.bhpAmount !== undefined && it.bhpAmount >= 0) updateData.bhpAmount = it.bhpAmount;
-        if (it.marginPct !== undefined) updateData.marginPct = it.marginPct;
-        if (it.sellingPrice !== undefined && it.sellingPrice > 0) updateData.price = it.sellingPrice;
-        if (it.taxType) {
-          const isPpn = it.taxType === 'PPN';
-          updateData.isPpnIncluded = isPpn;
-          updateData.ppnRate = isPpn ? 11 : 0;
-
-          const purchase = it.purchasePrice ?? target.purchasePrice ?? 0;
-          const sell = it.sellingPrice ?? target.price ?? 0;
-
-          if (isPpn) {
-            updateData.purchasePriceIncPpn = purchase;
-            updateData.purchasePriceNonPpn = Math.round(purchase / 1.11);
-            updateData.priceIncPpn = sell;
-            updateData.priceNonPpn = Math.round(sell / 1.11);
-          } else {
-            updateData.purchasePriceNonPpn = purchase;
-            updateData.purchasePriceIncPpn = Math.round(purchase * 1.11);
-            updateData.priceNonPpn = sell;
-            updateData.priceIncPpn = Math.round(sell * 1.11);
-          }
+    const payload = items.map(item => {
+      const target = medicines.find(medicine => medicine.id === item.medicineId);
+      if (!target) throw new Error(`Barang ${item.medicineId} tidak ditemukan`);
+      const masterPatch: Partial<Medicine> = {};
+      if (item.updateMedicineMaster && currentUser?.role === 'admin') {
+        const purchase = item.purchasePrice ?? target.purchasePrice ?? 0;
+        const sell = item.sellingPrice ?? target.price;
+        Object.assign(masterPatch, { purchasePrice: purchase, bhpAmount: item.bhpAmount ?? target.bhpAmount, marginPct: item.marginPct ?? target.marginPct, price: sell, noBatch: item.noBatch ?? target.noBatch });
+        if (item.taxType) {
+          const ppn = item.taxType === 'PPN';
+          Object.assign(masterPatch, { isPpnIncluded: ppn, ppnRate: ppn ? 11 : 0, purchasePriceIncPpn: ppn ? purchase : Math.round(purchase * 1.11), purchasePriceNonPpn: ppn ? Math.round(purchase / 1.11) : purchase, priceIncPpn: ppn ? sell : Math.round(sell * 1.11), priceNonPpn: ppn ? Math.round(sell / 1.11) : sell });
         }
       }
-
-      try {
-        const updated = await apiUpdateMedicine(it.medicineId, updateData);
-        setMedicines(prev => prev.map(m => m.id === it.medicineId ? updated : m));
-
-        const historyData: Omit<StockHistory, 'id'> = {
-          medicineId: target.id,
-          medicineCode: target.code,
-          medicineName: target.name,
-          type: 'masuk',
-          amount: it.amount,
-          prevStock,
-          newStock,
-          date: dateStr,
-          note: it.note || 'Stok masuk bulk',
-          user: currentUser?.name || 'Sistem',
-          taxType: it.taxType,
-          purchasePrice: it.purchasePrice,
-          sellingPrice: it.sellingPrice,
-          ppnAmount: it.ppnAmount,
-          marginPct: it.marginPct,
-          bhpAmount: it.bhpAmount,
-          noBatch: it.noBatch ?? target.noBatch,
-          itemType: target.itemType || 'obat',
-        };
-        const saved = await addStockHistory(historyData);
-        newHistoryItems.push(saved);
-      } catch (err) {
-        console.error(`bulkAddStock failed for ${it.medicineId}:`, err);
-      }
-    }
-
-    if (newHistoryItems.length > 0) {
-      setStockHistory(prev => [...newHistoryItems, ...prev]);
-    }
+      return { ...item, ...(Object.keys(masterPatch).length ? { masterPatch, expectedRevision: target.revision ?? 1 } : {}) };
+    });
+    const receiptReference = reference ?? (items[0]?.supplier || items[0]?.invoiceNo ? { supplier: items[0].supplier || '', invoiceNo: items[0].invoiceNo || '' } : undefined);
+    const result = await receiveInventory(payload, 'receipt-bulk', receiptReference);
+    const masterPatches = new Map<string, Partial<Medicine>>();
+    payload.forEach(item => { if (item.masterPatch) masterPatches.set(item.medicineId, item.masterPatch); });
+    applyInventoryResult(result, masterPatches);
   };
 
   // Customer Actions
@@ -739,13 +491,6 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     const memberNo = `MBR-${String(memberCount).padStart(3, '0')}`;
     const created = await apiAddCustomer({ ...data, memberNo, totalSpent: 0, totalTransactions: 0, createdAt: getWIBDateString() });
     setCustomers(prev => [created, ...prev]);
-    try {
-      const [freshMedicines, freshCustomerPrices] = await Promise.all([getMedicines(), getMedicineCustomerPrices()]);
-      setMedicines(freshMedicines);
-      setMedicineCustomerPrices(freshCustomerPrices);
-    } catch (refreshError) {
-      console.error('Customer berhasil dibuat, tetapi refresh harga customer gagal:', refreshError);
-    }
     return created;
   };
 
@@ -810,10 +555,6 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     ppnRate?: number;
     isPpnIncluded?: boolean;
   }): Promise<Transaction> => {
-    const todayStr = new Date().toISOString().replace(/-/g, '').substring(0, 8);
-    const countToday = transactions.filter(t => t.trxNo.includes(todayStr)).length + 1;
-    const trxNo = `TRX-${todayStr}-${String(countToday).padStart(3, '0')}`;
-
     const rawTotalAmount = items.reduce((sum, item) => sum + item.subtotal, 0);
 
     let finalMarkupRate = 0;
@@ -902,12 +643,10 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
     const costAmount = obatCostAmount + nonObatCostAmount;
 
-    const nowFormatted = getWIBDateTimeString();
-
     const newTransaction: Transaction = {
-      id: `trx-${Date.now()}`,
-      trxNo,
-      date: nowFormatted,
+      id: '',
+      trxNo: '',
+      date: '',
       customerId: customerObj?.id,
       customerName: customerObj?.name,
       customerMemberNo: customerObj?.memberNo,
@@ -921,8 +660,8 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       nonObatTotalAmount,
       obatCostAmount,
       nonObatCostAmount,
-      cashierName: currentUser?.name || 'Kasir',
-      cashierUsername: currentUser?.username || 'kasir',
+      cashierName: '',
+      cashierUsername: '',
       items: items.map(item => ({
         ...item,
         isPpn: finalTaxType === 'PPN' ? (item.isPpn !== false) : false,
@@ -947,12 +686,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     // Delegate to server: atomic stock deduction + stock_history + customer/doctor metrics
     const { id: _omit, ...transactionPayload } = newTransaction;
     const saved = await apiCreateTransaction(transactionPayload as Omit<Transaction, 'id'>);
-
-    // Refresh authoritative state from server
-    const [freshMeds, freshHistory] = await Promise.all([getMedicines(), getStockHistory()]);
-    setMedicines(freshMeds);
-    setStockHistory(freshHistory);
-    setTransactions(prev => [saved, ...prev]);
+    applyInventoryResult(saved as Transaction & { movements?: Array<{ medicineId: string; newStock: number; revision?: number }> });
     setLastTransaction(saved);
 
     return saved;
@@ -960,53 +694,56 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
   // Cancel Transaction (Admin Only)
   const cancelTransaction = async (transactionId: string, reason: string): Promise<void> => {
-    const target = transactions.find(t => t.id === transactionId);
-    if (!target || target.status === 'Dibatalkan') return;
-
     const updated = await apiCancelTransaction(transactionId, {
       cancel_reason: reason,
       cancelled_by: currentUser?.name || 'Admin',
     });
-
-    const freshMeds = await getMedicines();
-    setMedicines(freshMeds);
-    setTransactions(prev => prev.map(t => t.id === transactionId ? updated : t));
+    applyInventoryResult(updated as Transaction & { movements?: Array<{ medicineId: string; newStock: number; revision?: number }> });
   };
 
   // Auth & Session Logic
-  const login = (usernameInput: string, passwordInput: string) => {
-    const cleanUsername = usernameInput.trim().toLowerCase();
-    const foundUser = users.find(u => u.username.toLowerCase() === cleanUsername);
+  const login = async (usernameInput: string, passwordInput: string) => {
+    try {
+      setIsLoading(true);
+      const session = await loginUser(usernameInput.trim(), passwordInput);
+      setAuthSession(session.token, session.user);
+      setCurrentUser(session.user);
+      await loadAuthenticatedData();
+      setApiError(null);
+      setNeedsBootstrap(false);
+      return { success: true, message: `Selamat datang, ${session.user.name}!`, user: session.user };
+    } catch (error) {
+      clearAuthSession();
+      setCurrentUser(null);
+      return { success: false, message: error instanceof Error ? error.message : String(error) };
+    } finally { setIsLoading(false); }
+  };
 
-    if (!foundUser || (foundUser.password && foundUser.password !== passwordInput)) {
-      return {
-        success: false,
-        message: 'Username atau password salah. Jika Anda lupa username/password, silakan hubungi Admin Utama untuk reset credentials.',
-      };
-    }
-
-    if (foundUser.status !== 'aktif') {
-      return {
-        success: false,
-        message: 'Akun Anda sedang nonaktif. Silakan hubungi Admin Utama untuk mengaktifkan kembali akun Anda.',
-      };
-    }
-
-    setCurrentUser(foundUser);
-    sessionStorage.setItem('apotek_active_user', JSON.stringify(foundUser));
-    return {
-      success: true,
-      message: `Selamat datang kembali, ${foundUser.name}!`,
-      user: foundUser,
-    };
+  const bootstrapAdmin = async (name: string, username: string, password: string) => {
+    try {
+      setIsLoading(true);
+      const session = await apiBootstrapAdmin(name.trim(), username.trim(), password);
+      setAuthSession(session.token, session.user);
+      setCurrentUser(session.user);
+      await loadAuthenticatedData();
+      setNeedsBootstrap(false);
+      setApiError(null);
+      return { success: true, message: `Admin ${session.user.name} berhasil dibuat.`, user: session.user };
+    } catch (error) {
+      clearAuthSession();
+      setCurrentUser(null);
+      return { success: false, message: error instanceof Error ? error.message : String(error) };
+    } finally { setIsLoading(false); }
   };
 
   const logout = () => {
+    void logoutUser().catch(() => undefined);
+    clearAuthSession();
     setCurrentUser(null);
-    sessionStorage.removeItem('apotek_active_user');
+    setMedicines([]); setCustomers([]); setDoctors([]); setCashFlows([]); setUsers([]);
   };
 
-  const updateProfile = ({
+  const updateProfile = async ({
     name,
     username,
     phone,
@@ -1018,7 +755,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     phone?: string;
     currentPassword?: string;
     newPassword?: string;
-  }) => {
+  }): Promise<{ success: boolean; message: string }> => {
     if (!currentUser) return { success: false, message: 'Tidak ada sesi login aktif.' };
 
     const cleanUsername = username.trim();
@@ -1026,19 +763,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       return { success: false, message: 'Nama dan Username wajib diisi.' };
     }
 
-    const existing = users.find(
-      u => u.username.toLowerCase() === cleanUsername.toLowerCase() && u.id !== currentUser.id
-    );
-    if (existing) {
-      return { success: false, message: 'Username sudah digunakan oleh akun lain.' };
-    }
-
-    let updatedPassword = currentUser.password;
     if (newPassword && newPassword.trim().length > 0) {
-      if (currentUser.password && currentPassword !== currentUser.password) {
-        return { success: false, message: 'Password saat ini salah.' };
-      }
-
       const val = validatePasswordStrength(newPassword);
       if (!val.isValid) {
         return {
@@ -1046,22 +771,14 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           message: `Password baru tidak memenuhi standar keamanan: ${val.errors.join(' ')}`,
         };
       }
-      updatedPassword = newPassword;
     }
-
-    const updatedUser: User = {
-      ...currentUser,
-      name: name.trim(),
-      username: cleanUsername,
-      phone: phone?.trim(),
-      password: updatedPassword,
-    };
-
-    setUsers(prev => prev.map(u => (u.id === currentUser.id ? updatedUser : u)));
-    setCurrentUser(updatedUser);
-    sessionStorage.setItem('apotek_active_user', JSON.stringify(updatedUser));
-
-    return { success: true, message: 'Profil dan kredensial Anda berhasil diperbarui.' };
+    try {
+      const updatedUser = await updateProfileApi({ name: name.trim(), username: cleanUsername, phone: phone?.trim(), currentPassword, newPassword });
+      setUsers(prev => prev.map(user => user.id === currentUser.id ? updatedUser : user));
+      setCurrentUser(updatedUser);
+      sessionStorage.setItem('apotek_active_user', JSON.stringify(updatedUser));
+      return { success: true, message: 'Profil dan kredensial Anda berhasil diperbarui.' };
+    } catch (error) { return { success: false, message: error instanceof Error ? error.message : String(error) }; }
   };
 
   // CashFlow & User Management
@@ -1121,33 +838,6 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     setSettings(updated);
   };
 
-  // Reset to default sample state
-  const resetToDefaultData = async (): Promise<void> => {
-    const { initialMedicines, initialCustomers, initialDoctors, initialTransactions, initialStockHistory } = await import('../data/initialData');
-    await resetData({
-      settings: initialSettings,
-      users: initialUsers,
-      medicines: initialMedicines,
-      customers: initialCustomers,
-      doctors: initialDoctors,
-      transactions: initialTransactions,
-      stockHistory: initialStockHistory,
-      cashFlows: [],
-    });
-    const fresh = await initializeApp();
-    setMedicines(fresh.medicines);
-    setCustomers(fresh.customers);
-    setDoctors(fresh.doctors);
-    setUsers(fresh.users);
-    setTransactions(fresh.transactions);
-    setStockHistory(fresh.stockHistory);
-    setCashFlows(fresh.cashFlows);
-    setSettings(fresh.settings);
-    setMedicineCustomerPrices(fresh.medicineCustomerPrices);
-    setCurrentUser(null);
-    sessionStorage.removeItem('apotek_active_user');
-  };
-
   return (
     <AppContext.Provider
       value={{
@@ -1158,16 +848,15 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         users,
 
         login,
+        bootstrapAdmin,
+        needsBootstrap,
         logout,
         updateProfile,
         medicines,
         customers,
         doctors,
-        transactions,
-        stockHistory,
         settings,
         cashFlows,
-        medicineCustomerPrices,
 
         addCashFlow,
         deleteCashFlow,
@@ -1177,9 +866,6 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         deleteMedicine,
         restoreMedicine,
 
-        addMedicineCustomerPrice,
-        deleteMedicineCustomerPrice,
-        getCustomerPricesForMedicine,
         syncCustomerPrices,
 
         addStock,
@@ -1202,7 +888,6 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         updateUser,
         deleteUser,
         updateSettings,
-        resetToDefaultData,
 
         lowStockCount,
         expiredCount,

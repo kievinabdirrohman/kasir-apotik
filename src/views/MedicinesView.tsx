@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { useApp } from '../context/AppContext';
 import { Medicine, MedicineCategory, MedicineCustomPriceCustomer } from '../types';
 import { PaginationControls } from '../components/PaginationControls';
@@ -6,6 +6,7 @@ import { MedicineUnitEditor, type EditableMedicineUnit, type EditableCustomPrice
 import { MedicinePriceSummary } from '../components/MedicinePriceSummary';
 import { SyncCustomerPricesButton } from '../components/SyncCustomerPricesButton';
 import { InlineNotice } from '../components/InlineNotice';
+import { getMedicineDetails, getStockHistoryPage, type StockHistoryPage } from '../services/api';
 import { formatRupiah, getExpiredStatus, getDaysUntilExpired, formatDate, formatStockDisplay } from '../utils/formatters';
 import { AVAILABLE_UNITS, getMedicineUnits, markupPctFromPrice, normalizeMedicineUnits, purchasePricePerBaseFromPackage, synchronizePrimaryUnit, synchronizeUnitPurchasePrices } from '../utils/unitConversion';
 import {
@@ -39,7 +40,6 @@ export const MedicinesView: React.FC = () => {
     updateMedicine,
     deleteMedicine,
     restoreMedicine,
-    stockHistory,
     currentUser,
     setActiveTab,
     customers,
@@ -74,6 +74,12 @@ export const MedicinesView: React.FC = () => {
   const [deletingMedicine, setDeletingMedicine] = useState<Medicine | null>(null);
   const [restoringMedicine, setRestoringMedicine] = useState<Medicine | null>(null);
   const [alertMessage, setAlertMessage] = useState<string | null>(null);
+  const [isSaving, setIsSaving] = useState(false);
+  const [saveOutcomeUnknown, setSaveOutcomeUnknown] = useState(false);
+  const saveLockRef = useRef(false);
+  const frozenSaveRef = useRef<{ medicineId?: string; data: Omit<Medicine, 'id'> } | null>(null);
+  const [isConfirmingMasterAction, setIsConfirmingMasterAction] = useState(false);
+  const masterActionLockRef = useRef(false);
 
   // Stock History Modal State
   const [selectedHistoryMed, setSelectedHistoryMed] = useState<Medicine | null>(null);
@@ -81,11 +87,26 @@ export const MedicinesView: React.FC = () => {
   // Stock history modal pagination
   const [historyPage, setHistoryPage] = useState(1);
   const HISTORY_ITEMS_PER_PAGE = 10;
+  const [medicineHistory, setMedicineHistory] = useState<StockHistoryPage | null>(null);
+  const [medicineHistoryError, setMedicineHistoryError] = useState<string | null>(null);
 
   const openHistoryModal = (med: Medicine) => {
     setHistoryPage(1);
+    setMedicineHistory(null);
+    setMedicineHistoryError(null);
     setSelectedHistoryMed(med);
   };
+
+  useEffect(() => {
+    if (!selectedHistoryMed) return;
+    let active = true;
+    setMedicineHistory(null);
+    setMedicineHistoryError(null);
+    getStockHistoryPage({ medicineId: selectedHistoryMed.id, page: historyPage, pageSize: HISTORY_ITEMS_PER_PAGE })
+      .then(data => { if (active) setMedicineHistory(data); })
+      .catch(error => { if (active) setMedicineHistoryError(error instanceof Error ? error.message : String(error)); });
+    return () => { active = false; };
+  }, [selectedHistoryMed?.id, historyPage]);
 
   // General Form Fields
   const [code, setCode] = useState('');
@@ -186,6 +207,8 @@ export const MedicinesView: React.FC = () => {
   };
 
   const openAddModal = () => {
+    frozenSaveRef.current = null;
+    setSaveOutcomeUnknown(false);
     setAlertMessage(null);
     setEditingMedicine(null);
     const count = medicines.length + 1;
@@ -226,7 +249,20 @@ export const MedicinesView: React.FC = () => {
     setIsFormOpen(true);
   };
 
-  const openEditModal = (med: Medicine) => {
+  const editRequestRef = useRef(0);
+  const openEditModal = async (catalogMedicine: Medicine) => {
+    frozenSaveRef.current = null;
+    setSaveOutcomeUnknown(false);
+    const requestId = ++editRequestRef.current;
+    let med = catalogMedicine;
+    if (!Array.isArray(med.units)) {
+      try { med = await getMedicineDetails(med.id); }
+      catch (error) {
+        if (requestId === editRequestRef.current) setAlertMessage(`Gagal memuat detail barang: ${error instanceof Error ? error.message : String(error)}`);
+        return;
+      }
+      if (requestId !== editRequestRef.current) return;
+    }
     setAlertMessage(null);
     setEditingMedicine(med);
     setCode(med.code);
@@ -273,8 +309,9 @@ export const MedicinesView: React.FC = () => {
     setIsFormOpen(true);
   };
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (saveLockRef.current) return;
     if (!code.trim() || !name.trim() || priceIncPpn < 0 || priceNonPpn < 0) {
       setAlertMessage('Mohon isi kode, nama obat, dan harga yang valid.');
       return;
@@ -294,6 +331,7 @@ export const MedicinesView: React.FC = () => {
       : 0;
     const configuredUnits = synchronizeUnitPurchasePrices(sourceUnits, canonicalHpp).map((row, index) => ({
       ...row,
+      multiplierToBase: Number(row.multiplierToBase) || 1,
       id: row.id || `unit-${Date.now()}-${index}`,
       medicineId: editingMedicine?.id || '',
       sortOrder: index,
@@ -312,7 +350,7 @@ export const MedicinesView: React.FC = () => {
       sortOrder: index,
     }));
 
-    const medData = {
+    const medData: Omit<Medicine, 'id'> = {
       code,
       name,
       itemType,
@@ -339,13 +377,33 @@ export const MedicinesView: React.FC = () => {
       normalCustomerPrices,
     };
 
-    if (editingMedicine) {
-      updateMedicine(editingMedicine.id, medData, stockAdjustmentNote);
-    } else {
-      addMedicine(medData);
+    const frozen = frozenSaveRef.current;
+    const data = frozen?.data ?? medData;
+    const medicineId = frozen?.medicineId ?? editingMedicine?.id;
+    saveLockRef.current = true;
+    setIsSaving(true);
+    setAlertMessage(null);
+    try {
+      if (medicineId) await updateMedicine(medicineId, data, stockAdjustmentNote);
+      else await addMedicine(data);
+      frozenSaveRef.current = null;
+      setSaveOutcomeUnknown(false);
+      setIsFormOpen(false);
+    } catch (error) {
+      const result = error as { status?: number; code?: string };
+      const unknown = result.code === 'RESULT_UNKNOWN' || result.status === 0 || (result.status ?? 0) >= 500;
+      if (unknown) {
+        frozenSaveRef.current = { medicineId, data };
+        setSaveOutcomeUnknown(true);
+      } else {
+        frozenSaveRef.current = null;
+        setSaveOutcomeUnknown(false);
+      }
+      setAlertMessage(`${unknown ? 'Hasil penyimpanan belum diketahui. Periksa dan coba lagi dengan data yang sama. ' : 'Gagal menyimpan barang. '}${error instanceof Error ? error.message : String(error)}`);
+    } finally {
+      saveLockRef.current = false;
+      setIsSaving(false);
     }
-
-    setIsFormOpen(false);
   };
 
   const handleDelete = (med: Medicine) => {
@@ -356,10 +414,19 @@ export const MedicinesView: React.FC = () => {
     setDeletingMedicine(med);
   };
 
-  const confirmDelete = () => {
-    if (deletingMedicine) {
-      deleteMedicine(deletingMedicine.id);
+  const confirmDelete = async () => {
+    if (!deletingMedicine || masterActionLockRef.current) return;
+    masterActionLockRef.current = true;
+    setIsConfirmingMasterAction(true);
+    try {
+      await deleteMedicine(deletingMedicine.id);
       setDeletingMedicine(null);
+      setAlertMessage(null);
+    } catch (error) {
+      setAlertMessage(`Gagal mengarsipkan barang: ${error instanceof Error ? error.message : String(error)}`);
+    } finally {
+      masterActionLockRef.current = false;
+      setIsConfirmingMasterAction(false);
     }
   };
 
@@ -371,10 +438,19 @@ export const MedicinesView: React.FC = () => {
     setRestoringMedicine(med);
   };
 
-  const confirmRestore = () => {
-    if (restoringMedicine) {
-      restoreMedicine(restoringMedicine.id);
+  const confirmRestore = async () => {
+    if (!restoringMedicine || masterActionLockRef.current) return;
+    masterActionLockRef.current = true;
+    setIsConfirmingMasterAction(true);
+    try {
+      await restoreMedicine(restoringMedicine.id);
       setRestoringMedicine(null);
+      setAlertMessage(null);
+    } catch (error) {
+      setAlertMessage(`Gagal memulihkan barang: ${error instanceof Error ? error.message : String(error)}`);
+    } finally {
+      masterActionLockRef.current = false;
+      setIsConfirmingMasterAction(false);
     }
   };
 
@@ -1253,6 +1329,7 @@ export const MedicinesView: React.FC = () => {
               <button
                 type="button"
                 onClick={() => setIsFormOpen(false)}
+                disabled={isSaving || saveOutcomeUnknown}
                 className="p-2 text-slate-400 hover:text-slate-600 rounded-xl hover:bg-slate-100"
               >
                 <X className="w-5 h-5" />
@@ -1260,6 +1337,7 @@ export const MedicinesView: React.FC = () => {
             </div>
 
             <form onSubmit={handleSubmit} className="space-y-4 text-sm">
+              <fieldset disabled={isSaving || saveOutcomeUnknown} className="min-w-0 space-y-4 border-0 p-0 m-0">
               {alertMessage && (
                 <InlineNotice
                   message={alertMessage}
@@ -1710,11 +1788,14 @@ export const MedicinesView: React.FC = () => {
                 onNormalCustomerPricesChange={setNormalCustomerPrices}
               />
 
+              </fieldset>
+
               <div className="flex items-center gap-3 pt-2 justify-between">
                 <label className="flex items-center gap-2 font-bold text-slate-700 cursor-pointer">
                   <input
                     type="checkbox"
                     checked={isActive}
+                    disabled={isSaving || saveOutcomeUnknown}
                     onChange={e => setIsActive(e.target.checked)}
                     className="w-4 h-4 rounded text-emerald-600 focus:ring-emerald-500"
                   />
@@ -1725,16 +1806,19 @@ export const MedicinesView: React.FC = () => {
                   <button
                     type="button"
                     onClick={() => setIsFormOpen(false)}
+                    disabled={isSaving || saveOutcomeUnknown}
                     className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold rounded-xl text-sm transition-colors"
                   >
                     Batal
                   </button>
                   <button
                     type="submit"
-                    className="px-5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold rounded-xl text-sm transition-all shadow-md flex items-center gap-1.5"
+                    disabled={isSaving}
+                    aria-busy={isSaving}
+                    className="px-5 py-2 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 disabled:cursor-wait text-white font-extrabold rounded-xl text-sm transition-all shadow-md flex items-center gap-1.5"
                   >
                     <CheckCircle2 className="w-4 h-4" />
-                    {editingMedicine ? 'Simpan Perubahan' : 'Simpan Item Baru'}
+                    {isSaving ? 'Menyimpan...' : saveOutcomeUnknown ? 'Periksa & Coba Lagi' : editingMedicine ? 'Simpan Perubahan' : 'Simpan Item Baru'}
                   </button>
                 </div>
               </div>
@@ -1767,15 +1851,12 @@ export const MedicinesView: React.FC = () => {
 
             <div className="p-6 max-h-[60vh] overflow-y-auto">
               {(() => {
-                const medHistoryList = stockHistory.filter(sh => sh.medicineId === selectedHistoryMed.id);
-                const totalHistoryPages = Math.ceil(medHistoryList.length / HISTORY_ITEMS_PER_PAGE);
-                const safeHistoryPage = Math.min(historyPage, Math.max(1, totalHistoryPages));
-                const paginatedHistory = medHistoryList.slice(
-                  (safeHistoryPage - 1) * HISTORY_ITEMS_PER_PAGE,
-                  safeHistoryPage * HISTORY_ITEMS_PER_PAGE
-                );
+                const totalHistory = medicineHistory?.total ?? 0;
+                const totalHistoryPages = Math.ceil(totalHistory / HISTORY_ITEMS_PER_PAGE);
 
-                if (medHistoryList.length === 0) {
+                if (medicineHistoryError) return <p className="text-center text-rose-600 py-6 text-xs">{medicineHistoryError}</p>;
+                if (!medicineHistory) return <p className="text-center text-slate-400 py-6 text-xs">Memuat riwayat stok...</p>;
+                if (totalHistory === 0) {
                   return (
                     <p className="text-center text-slate-400 py-6 text-xs">
                       Belum ada log pergerakan stok untuk {selectedHistoryMed.itemType === 'non_obat' ? 'barang non-obat' : 'obat'} ini.
@@ -1785,6 +1866,7 @@ export const MedicinesView: React.FC = () => {
 
                 return (
                   <>
+                    {medicineHistory.rows.length === 0 ? null : (
                     <table className="w-full text-left border-collapse text-xs">
                       <thead>
                         <tr className="border-b border-slate-200 text-slate-500 font-bold uppercase text-[10px]">
@@ -1798,7 +1880,7 @@ export const MedicinesView: React.FC = () => {
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-100">
-                        {paginatedHistory.map((sh, idx) => (
+                        {medicineHistory.rows.map((sh, idx) => (
                           <tr key={`${sh.id}-${idx}`} className="hover:bg-slate-50">
                             <td className="py-2 text-slate-500">{sh.date}</td>
                             <td className="py-2">
@@ -1829,12 +1911,13 @@ export const MedicinesView: React.FC = () => {
                         ))}
                       </tbody>
                     </table>
+                    )}
 
                     <PaginationControls
-                      currentPage={safeHistoryPage}
+                      currentPage={historyPage}
                       totalPages={totalHistoryPages}
                       onPageChange={setHistoryPage}
-                      totalItems={medHistoryList.length}
+                      totalItems={totalHistory}
                       itemsPerPage={HISTORY_ITEMS_PER_PAGE}
                     />
                   </>
@@ -1891,16 +1974,19 @@ export const MedicinesView: React.FC = () => {
             <div className="flex items-center justify-end gap-2.5 pt-2">
               <button
                 onClick={() => setDeletingMedicine(null)}
+                disabled={isConfirmingMasterAction}
                 className="px-4 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold transition-colors"
               >
                 Batal
               </button>
               <button
                 onClick={confirmDelete}
-                className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold transition-colors flex items-center gap-1.5 shadow-sm shadow-rose-200"
+                disabled={isConfirmingMasterAction}
+                aria-busy={isConfirmingMasterAction}
+                className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 disabled:opacity-60 text-white text-xs font-bold transition-colors flex items-center gap-1.5 shadow-sm shadow-rose-200"
               >
                 <Trash2 className="w-4 h-4" />
-                Ya, Hapus Produk
+                {isConfirmingMasterAction ? 'Mengarsipkan...' : 'Ya, Hapus Produk'}
               </button>
             </div>
           </div>
@@ -1933,16 +2019,19 @@ export const MedicinesView: React.FC = () => {
             <div className="flex items-center justify-end gap-2.5 pt-2">
               <button
                 onClick={() => setRestoringMedicine(null)}
+                disabled={isConfirmingMasterAction}
                 className="px-4 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold transition-colors"
               >
                 Batal
               </button>
               <button
                 onClick={confirmRestore}
-                className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold transition-colors flex items-center gap-1.5"
+                disabled={isConfirmingMasterAction}
+                aria-busy={isConfirmingMasterAction}
+                className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-xs font-bold transition-colors flex items-center gap-1.5"
               >
                 <RotateCcw className="w-4 h-4" />
-                Ya, Pulihkan ke Katalog
+                {isConfirmingMasterAction ? 'Memulihkan...' : 'Ya, Pulihkan ke Katalog'}
               </button>
             </div>
           </div>

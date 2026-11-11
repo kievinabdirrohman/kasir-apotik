@@ -229,7 +229,7 @@ const sections: TutorialSection[] = [
     steps: [
       {
         title: 'Tambah item baru',
-        desc: 'Klik tombol "Tambah" (biasanya di pojok kanan atas halaman). Isi kode item, nama, tipe (Obat / Non-Obat), kategori, satuan (Strip, Box, Lusin, dst), stok awal, stok minimum, lokasi rak, dan tanggal expired.',
+        desc: 'Klik tombol "Tambah". Isi kode, nama, tipe, kategori, satuan dasar terkecil, lalu satuan kemasan dan jumlah unit dasar per kemasan. Masukkan stok awal dalam satuan dasar; sistem mencatatnya sekali sebagai mutasi stok awal.',
       },
       {
         title: 'Isi harga & PPN dengan benar',
@@ -237,7 +237,7 @@ const sections: TutorialSection[] = [
       },
       {
         title: 'Simpan item baru',
-        desc: 'Klik "Simpan". Stok awal otomatis dicatat sebagai mutasi "Stok awal obat/barang baru" pada riwayat stok.',
+        desc: 'Klik "Simpan". Barang dan mutasi stok awal disimpan bersama; bila penyimpanan gagal, keduanya dibatalkan.',
       },
       {
         title: 'Cari & filter katalog',
@@ -368,11 +368,11 @@ const sections: TutorialSection[] = [
     steps: [
       {
         title: 'Tab Stok Masuk — isi data pembelian',
-        desc: 'Pilih obat/barang, masukkan jumlah masuk, harga beli (HPP), biaya BHP, margin, dan harga jual. Pilih status PPN (PPN / Non-PPN) sesuai faktur supplier.',
+        desc: 'Pilih barang dan satuan kemasan, lalu isi jumlah faktur, HPP, dan status pajak. Sistem mengalikan jumlah kemasan dengan konversi tersimpan dan menambah stok satu kali. Simpan nama supplier serta nomor faktur untuk pemeriksaan faktur berulang.',
       },
       {
         title: 'Perbarui data master (opsional)',
-        desc: 'Centang opsi "perbarui data master" bila harga beli/harga jual baru juga harus mengubah harga di katalog Obat & Stok.',
+        desc: 'Hanya admin yang dapat mengubah harga atau konfigurasi master dari penerimaan. Kasir dapat mencatat harga beli sebagai snapshot faktur tanpa mengubah harga katalog.',
       },
       {
         title: 'Stok masuk tunggal atau bulk',
@@ -380,7 +380,7 @@ const sections: TutorialSection[] = [
       },
       {
         title: 'Tab Penyesuaian — stok opname',
-        desc: 'Masukkan stok fisik hasil penghitungan. Sistem menghitung selisih (kurang/lebih) otomatis dan mencatat penyesuaian beserta catatan Anda. Contoh: stok sistem 10 strip, hasil hitung fisik 8 strip → sistem mencatat selisih −2. Tersedia mode "Bulk Opname" per kategori.',
+        desc: 'Admin memasukkan stok fisik dan alasan. Hanya baris yang diubah yang disimpan. Jika stok berubah sejak penghitungan dimulai, periksa ulang angka terbaru sebelum konfirmasi; konversi satuan yang sudah dipakai tidak dapat diubah.',
       },
       {
         title: 'Pantau riwayat mutasi',
@@ -435,7 +435,7 @@ const sections: TutorialSection[] = [
     steps: [
       {
         title: 'Cari atau scan item',
-        desc: 'Ketik nama/kode obat pada kotak pencarian, atau arahkan scanner barcode ke barcode obat (input scan otomatis fokus). Filter kategori dan status PPN tersedia di bagian atas katalog.',
+        desc: 'Ketik nama/kode, atau scan barcode. Scan berulang untuk barcode yang sama berarti menambah jumlah barang lagi. Jika pemilihan harga muncul, scan berikutnya diproses berurutan setelah pilihan selesai.',
       },
       {
         title: 'Tambah item ke keranjang',
@@ -464,7 +464,7 @@ const sections: TutorialSection[] = [
     ],
     filters: [
       { name: 'Pencarian produk', desc: 'Cari item berdasarkan nama atau kode; cocok untuk produk yang tidak memiliki barcode.' },
-      { name: 'Scan barcode', desc: 'Scanner USB: arahkan ke barcode — item otomatis masuk keranjang dan kolom scan fokus kembali. Jika barcode tidak ditemukan muncul peringatan "not found".' },
+      { name: 'Scan barcode', desc: 'Scanner USB: arahkan ke barcode. Setiap scan yang berhasil menambah satu jumlah; scan cepat tidak diabaikan. Jika barcode tidak ditemukan atau stok tidak cukup, kasir menampilkan peringatan.' },
       { name: 'Filter kategori', desc: 'Kategori item untuk mempersempit katalog produk yang ditampilkan.' },
       { name: 'Filter PPN (all / ppn / non_ppn)', desc: 'Menampilkan hanya produk sesuai status pajak. Saat keranjang terisi, tipe pajak transaksi terkunci — ganti hanya setelah keranjang dikosongkan.' },
       { name: 'Filter Dokter & Customer', desc: 'Daftar pilihan customer/member dan dokter (hanya dokter status Aktif).' },

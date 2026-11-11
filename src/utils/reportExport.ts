@@ -350,7 +350,7 @@ export function isValidAuditBookDateRange(range: AuditBookDateRange): boolean {
     && range.startDate <= range.endDate;
 }
 
-function financePeriodRange(filter: FinanceFilterSnapshot): [string, string] | null {
+export function financePeriodRange(filter: FinanceFilterSnapshot): [string, string] | null {
   if (filter.reportPeriod === 'semua') return null;
   if (filter.reportPeriod === 'kustom') return [filter.customStartDate, filter.customEndDate];
 

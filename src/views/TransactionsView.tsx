@@ -27,15 +27,13 @@ import {
 } from 'lucide-react';
 import { PaginationControls } from '../components/PaginationControls';
 import { InlineNotice } from '../components/InlineNotice';
+import { getReportDataSnapshot, getTransactionPage, type TransactionPage } from '../services/api';
 
 export const TransactionsView: React.FC = () => {
   const {
-    transactions,
     medicines,
     customers,
     doctors,
-    stockHistory,
-    cashFlows,
     settings,
     cancelTransaction,
     currentUser,
@@ -68,6 +66,8 @@ export const TransactionsView: React.FC = () => {
   const [showAdvanceFilters, setShowAdvanceFilters] = useState<boolean>(false);
   const [isExporting, setIsExporting] = useState(false);
   const [pageNotice, setPageNotice] = useState<string | null>(null);
+  const [pageData, setPageData] = useState<TransactionPage | null>(null);
+  const [refreshKey, setRefreshKey] = useState(0);
 
   // Cancel Modal state
   const [cancellingTrx, setCancellingTrx] = useState<Transaction | null>(null);
@@ -141,76 +141,18 @@ export const TransactionsView: React.FC = () => {
 
     setCancelError(null);
     await cancelTransaction(cancellingTrx.id, cancelReason);
+    setRefreshKey(value => value + 1);
     setCancellingTrx(null);
     setCancelReason('');
   };
 
-  // Unique list of Cashiers from transactions
-  const cashierOptions = Array.from(
-    new Set(transactions.map(t => t.cashierName).filter(Boolean))
-  );
-
-  // Filtered Transactions Logic
-  const filteredTransactions = transactions.filter(trx => {
-    const trxDate = trx.date.split(' ')[0] || trx.date.split('T')[0];
-
-    // Date Range Filter
-    if (startDate && trxDate < startDate) return false;
-    if (endDate && trxDate > endDate) return false;
-
-    // Search Query
-    const matchesSearch =
-      trx.trxNo.toLowerCase().includes(searchTerm.toLowerCase()) ||
-      (trx.customerName && trx.customerName.toLowerCase().includes(searchTerm.toLowerCase())) ||
-      (trx.doctorName && trx.doctorName.toLowerCase().includes(searchTerm.toLowerCase())) ||
-      trx.cashierName.toLowerCase().includes(searchTerm.toLowerCase());
-
-    if (!matchesSearch) return false;
-
-    // Status Filter
-    if (statusFilter !== 'all' && trx.status !== statusFilter) return false;
-
-    // Payment Method Filter
-    if (methodFilter !== 'all' && trx.paymentMethod !== methodFilter) return false;
-
-    // Prescription Filter
-    if (prescriptionFilter === 'resep' && !trx.isPrescription) return false;
-    if (prescriptionFilter === 'non-resep' && trx.isPrescription) return false;
-
-    // Cashier Filter
-    if (cashierFilter !== 'all' && trx.cashierName.toLowerCase() !== cashierFilter.toLowerCase()) return false;
-
-    // Tax Filter (PPN vs NON_PPN)
-    if (taxFilter !== 'all') {
-      const isPpn = isPpnTransaction(trx);
-      if (taxFilter === 'PPN' && !isPpn) return false;
-      if (taxFilter === 'NON_PPN' && isPpn) return false;
-    }
-
-    return true;
-  });
-
-  // Calculate Metrics for Current Filter
-  const completedTrxs = filteredTransactions.filter(t => t.status === 'Selesai');
-  const totalOmset = completedTrxs.reduce((sum, t) => sum + t.totalAmount, 0);
-
-  // Tax Breakdown Metrics
-  const ppnTrxs = completedTrxs.filter(isPpnTransaction);
-  const nonPpnTrxs = completedTrxs.filter(t => !isPpnTransaction(t));
-
-  const totalDppAmount = ppnTrxs.reduce((sum, t) => {
-    const rate = t.ppnRate || 11;
-    return sum + (t.dppAmount ?? Math.round(t.totalAmount / (1 + rate / 100)));
-  }, 0);
-  const totalPpnAmount = ppnTrxs.reduce((sum, t) => {
-    const rate = t.ppnRate || 11;
-    const dpp = t.dppAmount ?? Math.round(t.totalAmount / (1 + rate / 100));
-    return sum + (t.ppnAmount ?? (t.totalAmount - dpp));
-  }, 0);
-  const totalOmsetNonPpn = nonPpnTrxs.reduce((sum, t) => sum + t.totalAmount, 0);
-
-  const totalSelesaiCount = completedTrxs.length;
-  const totalDibatalkanCount = filteredTransactions.filter(t => t.status === 'Dibatalkan').length;
+  const cashierOptions = pageData?.cashiers ?? [];
+  const filteredTransactions = pageData?.rows ?? [];
+  const totalOmset = Number(pageData?.summary.total_sales ?? 0);
+  const totalPpnAmount = Number(pageData?.summary.total_ppn ?? 0);
+  const totalOmsetNonPpn = Number(pageData?.summary.total_non_ppn ?? 0);
+  const totalSelesaiCount = Number(pageData?.summary.completed_count ?? 0);
+  const totalDibatalkanCount = Number(pageData?.summary.cancelled_count ?? 0);
 
   // Active filters count
   const activeFiltersCount =
@@ -230,11 +172,20 @@ export const TransactionsView: React.FC = () => {
     setCurrentPage(1);
   }, [searchTerm, statusFilter, startDate, endDate, methodFilter, prescriptionFilter, cashierFilter, taxFilter]);
 
-  const totalPages = Math.ceil(filteredTransactions.length / itemsPerPage);
-  const paginatedTransactions = filteredTransactions.slice(
-    (currentPage - 1) * itemsPerPage,
-    currentPage * itemsPerPage
-  );
+  React.useEffect(() => {
+    let active = true;
+    const timer = window.setTimeout(() => {
+      setPageData(null);
+      getTransactionPage({ page: currentPage, pageSize: itemsPerPage, from: startDate, to: endDate, search: searchTerm,
+        status: statusFilter, method: methodFilter, prescription: prescriptionFilter, cashier: cashierFilter, tax: taxFilter })
+        .then(data => { if (active) { setPageData(data); setPageNotice(null); } })
+        .catch(error => { if (active) setPageNotice(error instanceof Error ? error.message : String(error)); });
+    }, searchTerm ? 250 : 0);
+    return () => { active = false; window.clearTimeout(timer); };
+  }, [currentPage, itemsPerPage, startDate, endDate, searchTerm, statusFilter, methodFilter, prescriptionFilter, cashierFilter, taxFilter, refreshKey]);
+
+  const totalPages = Math.ceil((pageData?.total ?? 0) / itemsPerPage);
+  const paginatedTransactions = filteredTransactions;
 
   const openTrxDetail = (trx: Transaction) => {
     setDetailItemsPage(1);
@@ -277,17 +228,21 @@ export const TransactionsView: React.FC = () => {
     setIsExporting(true);
     try {
       const filters = updateAuditFilterState({ transactions: transactionFilterSnapshot() });
+      const range = scope === 'audit-book' && auditBookDateRange
+        ? { from: auditBookDateRange.startDate, to: auditBookDateRange.endDate }
+        : { from: startDate, to: endDate };
+      const snapshot = await getReportDataSnapshot(range.from, range.to);
       const model = buildAuditExportModel({
         scope,
         auditBookDateRange,
         settings,
         currentUser: currentUser || { name: 'Sistem', username: 'sistem', role: 'admin' },
-        transactions,
+        transactions: snapshot.transactions,
         customers,
         doctors,
         medicines,
-        stockHistory,
-        cashFlows,
+        stockHistory: snapshot.stockHistory,
+        cashFlows: snapshot.cashFlows,
         filters,
       });
       await downloadAuditPdf(model, logoImg);
@@ -599,7 +554,7 @@ export const TransactionsView: React.FC = () => {
         <div className="lg:hidden p-3 space-y-3 bg-slate-50/50">
           {paginatedTransactions.length === 0 ? (
             <div className="py-8 text-center text-slate-400 text-xs bg-white rounded-xl border border-slate-100">
-              Tidak ada riwayat transaksi yang cocok dengan filter.
+              {pageData ? 'Tidak ada riwayat transaksi yang cocok dengan filter.' : 'Memuat transaksi...'}
             </div>
           ) : (
             paginatedTransactions.map(trx => (
@@ -709,7 +664,7 @@ export const TransactionsView: React.FC = () => {
               {paginatedTransactions.length === 0 ? (
                 <tr>
                   <td colSpan={6} className="py-8 text-center text-slate-400">
-                    Tidak ada riwayat transaksi yang cocok dengan filter.
+                    {pageData ? 'Tidak ada riwayat transaksi yang cocok dengan filter.' : 'Memuat transaksi...'}
                   </td>
                 </tr>
               ) : (
@@ -838,7 +793,7 @@ export const TransactionsView: React.FC = () => {
         {totalPages > 1 && (
           <div className="flex items-center justify-between px-4 py-3 bg-white border-t border-slate-100 rounded-b-2xl">
             <span className="text-xs text-slate-500">
-              Menampilkan {((currentPage - 1) * itemsPerPage) + 1} - {Math.min(currentPage * itemsPerPage, filteredTransactions.length)} dari {filteredTransactions.length} riwayat
+              Menampilkan {((currentPage - 1) * itemsPerPage) + 1} - {Math.min(currentPage * itemsPerPage, pageData?.total ?? 0)} dari {pageData?.total ?? 0} riwayat
             </span>
             <div className="flex items-center gap-1">
               <button 

@@ -13,7 +13,6 @@
 
 import { app, BrowserWindow, dialog, ipcMain, shell } from 'electron';
 import type { Server } from 'node:http';
-import fs from 'node:fs';
 import path from 'node:path';
 import { createServerApp } from '../src/server/app.js';
 import {
@@ -101,8 +100,8 @@ async function migrateStorage(targetFolder: string): Promise<{ success: boolean;
     await stopApiServer();
 
     const backupPath = getBackupPath(sourcePath);
-    fs.copyFileSync(sourcePath, backupPath);
-    copyAndVerifyDatabase(sourcePath, targetPath);
+    await copyAndVerifyDatabase(sourcePath, backupPath);
+    await copyAndVerifyDatabase(sourcePath, targetPath);
 
     await startApiServer(targetPath);
     writeStorageLocation(storageUserDataPath, targetPath);

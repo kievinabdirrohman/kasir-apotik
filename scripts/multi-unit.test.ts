@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -11,20 +12,59 @@ const server = app.listen(0, '127.0.0.1');
 await new Promise<void>(resolve => server.once('listening', () => resolve()));
 const port = (server.address() as { port: number }).port;
 const api = `http://127.0.0.1:${port}`;
+let token = '';
+const transactionIds = new Map<string, string>();
+
+async function authorizedInit(pathname: string, init?: RequestInit): Promise<RequestInit> {
+  const headers = new Headers({ 'content-type': 'application/json', ...(init?.headers as Record<string, string> ?? {}) });
+  if (token) headers.set('Authorization', `Bearer ${token}`);
+  let body = init?.body;
+  if (typeof body === 'string' && init?.method && ['POST', 'PUT'].includes(init.method.toUpperCase())) {
+    try {
+      const parsed = JSON.parse(body);
+      if ((pathname === '/api/medicines' && init.method.toUpperCase() === 'POST') || pathname === '/api/transactions' || /^\/api\/transactions\/[^/]+\/cancel$/.test(pathname) || /^\/api\/medicines\/[^/]+$/.test(pathname)) {
+        parsed.operationId ??= randomUUID();
+      }
+      const medicineMatch = pathname.match(/^\/api\/medicines\/([^/]+)$/);
+      if (medicineMatch && init.method.toUpperCase() === 'PUT') {
+        const row = db.prepare('SELECT revision FROM medicines WHERE id=?').get(decodeURIComponent(medicineMatch[1])) as { revision?: number } | undefined;
+        parsed.expectedRevision ??= row?.revision ?? 1;
+      }
+      body = JSON.stringify(parsed);
+    } catch {
+      // Preserve non-JSON requests used by unrelated endpoint checks.
+    }
+  }
+  return { ...init, headers, body };
+}
 
 async function request(pathname: string, init?: RequestInit): Promise<any> {
-  const response = await fetch(api + pathname, { headers: { 'content-type': 'application/json' }, ...init });
+  const cancelMatch = pathname.match(/^\/api\/transactions\/([^/]+)\/cancel$/);
+  const actualPath = cancelMatch ? `/api/transactions/${encodeURIComponent(transactionIds.get(decodeURIComponent(cancelMatch[1])) ?? decodeURIComponent(cancelMatch[1]))}/cancel` : pathname;
+  const response = await fetch(api + actualPath, await authorizedInit(pathname, init));
   const body = await response.json();
   assert.equal(response.ok, true, `${pathname}: ${body.error || response.status}`);
+  if (pathname === '/api/transactions' && init?.method === 'POST' && typeof init.body === 'string') {
+    const requested = JSON.parse(init.body);
+    if (requested.id && body.data?.id) transactionIds.set(requested.id, body.data.id);
+  }
   return body.data;
 }
 
 async function requestRaw(pathname: string, init?: RequestInit): Promise<{ response: Response; body: any }> {
-  const response = await fetch(api + pathname, { headers: { 'content-type': 'application/json' }, ...init });
+  const response = await fetch(api + pathname, await authorizedInit(pathname, init));
   return { response, body: await response.json() };
 }
 
 try {
+  const bootstrapResponse = await fetch(api + '/api/auth/bootstrap', {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ name: 'Test Admin', username: 'test-admin', password: 'test-password-123' }),
+  });
+  const bootstrapBody = await bootstrapResponse.json();
+  assert.equal(bootstrapResponse.ok, true, bootstrapBody.error || 'admin bootstrap failed');
+  token = bootstrapBody.data.token;
+
   const customer = await request('/api/customers', { method: 'POST', body: JSON.stringify({ memberNo: 'MBR-UNIT-001', name: 'Customer Unit', phone: '08123', status: 'Aktif', totalSpent: 0, totalTransactions: 0, createdAt: '2026-08-25' }) });
   const lusinMedicine = await request('/api/medicines', {
     method: 'POST',
@@ -217,6 +257,13 @@ try {
   await request('/api/transactions/tx-custom-package/cancel', { method: 'PUT', body: JSON.stringify({ cancel_reason: 'test', cancelled_by: 'test' }) });
   assert.equal((db.prepare('SELECT stock FROM medicines WHERE id = ?').get(medicine.id) as { stock: number }).stock, 1000);
 
+  const removedUsedUnit = await requestRaw(`/api/medicines/${medicine.id}`, {
+    method: 'PUT',
+    body: JSON.stringify({ units: [{ id: 'mu-pcs', unit: 'Pcs', multiplierToBase: 1, isPrimary: true }] }),
+  });
+  assert.equal(removedUsedUnit.response.status, 409);
+  assert.match(String(removedUsedUnit.body.error), /tidak dapat diubah atau dihapus/i);
+
   const exactStockInPayload = await request(`/api/medicines/${medicine.id}`, {
     method: 'PUT',
     body: JSON.stringify({
@@ -224,7 +271,9 @@ try {
       purchasePrice: 7000,
       units: [
         { id: 'mu-pcs', medicineId: medicine.id, unit: 'Pcs', multiplierToBase: 1, sortOrder: 0, pricePerBase: 9240, purchasePricePerBase: 7000, isPrimary: true },
-        { medicineId: medicine.id, unit: 'Sachet', multiplierToBase: 2333, sortOrder: 1, pricePerBase: 400, marginPct: 12, bhpAmount: 8, isPrimary: false },
+        { id: 'mu-strip', medicineId: medicine.id, unit: 'Strip', multiplierToBase: 10, sortOrder: 1, pricePerBase: 900, purchasePricePerBase: 450, isPrimary: false },
+        { id: 'mu-box', medicineId: medicine.id, unit: 'Box', multiplierToBase: 100, sortOrder: 2, pricePerBase: 800, purchasePricePerBase: 400, isPrimary: false },
+        { id: 'mu-sachet', medicineId: medicine.id, unit: 'Sachet', multiplierToBase: 2333, sortOrder: 3, pricePerBase: 400, marginPct: 12, bhpAmount: 8, isPrimary: false },
       ],
       customPrices: [{
         unitId: 'Sachet', unitName: 'Sachet', quantity: 1, totalPrice: 22232, sortOrder: 0, isActive: true,
@@ -291,7 +340,8 @@ try {
     (db.prepare('SELECT purchase_price_per_base FROM medicine_units WHERE medicine_id = ? ORDER BY sort_order').all('mu-margin') as Array<{ purchase_price_per_base: number }>).map(unit => unit.purchase_price_per_base),
     [600, 600],
   );
-  const historicalMarginTransaction = (await request('/api/transactions')).find((tx: any) => tx.id === 'tx-margin-snapshot');
+  const historicalMarginTransaction = (await request(`/api/transactions/page?search=${encodeURIComponent(marginTransaction.trxNo)}&page=1&pageSize=1`)).rows
+    .find((tx: any) => tx.id === transactionIds.get('tx-margin-snapshot'));
   assert.equal(historicalMarginTransaction.items[0].price, 1100);
   assert.deepEqual(historicalMarginTransaction.items.map((item: any) => item.profitAmount), [500, -100, -5000, -5700]);
   await request('/api/transactions/tx-margin-snapshot/cancel', { method: 'PUT', body: JSON.stringify({ cancel_reason: 'test', cancelled_by: 'test' }) });

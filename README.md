@@ -97,7 +97,7 @@ Skema dimigrasikan **secara aditif** saat aplikasi dinyalakan
 - `CREATE TABLE IF NOT EXISTS` (tanpa `DROP`) — tabel lama tetap utuh.
 - Migrasi versi dicatat di `PRAGMA user_version`.
 - Perubahan ke depan cukup menambah entri di array `MIGRATIONS` (mis. kolom baru
-  lewat `ALTER TABLE ... ADD COLUMN`), lalu naikkan `SCHEMA_VERSION`.
+  lewat `ALTER TABLE ... ADD COLUMN`); nomor skema mengikuti jumlah entri.
 
 Cara melakukan rilis versi berikutnya:
 
@@ -106,3 +106,39 @@ Cara melakukan rilis versi berikutnya:
    `sqlite/schema.sql` untuk database baru.
 3. `npm run electron:dist` → installer baru. Data lama otomatis di-upgrade
    saat user membuka aplikasi, tanpa kehilangan satu pun baris.
+
+## 5. Konsistensi stok dan pemeriksaan
+
+- Penjualan, penerimaan, koreksi, stok awal, dan pembatalan menulis stok, transaksi,
+  dan riwayat dalam satu transaksi SQLite. Setiap tindakan membawa `operationId`
+  sehingga retry dengan ID dan payload yang sama tidak menggandakan stok.
+- Writer memakai `BEGIN IMMEDIATE`, batas tunggu lock, dan retry terbatas untuk
+  `SQLITE_BUSY`; hasil sukses baru dikirim setelah commit.
+- POS memuat katalog inti tanpa relasi harga; detail satu barang diminta ketika
+  dipilih atau discan. Indeks barcode dan teks pencarian dibuat sekali, katalog
+  menampilkan maksimal 30 kartu, dan scan diproses berurutan.
+- Dashboard tidak mengunduh seluruh transaksi atau riwayat saat login. Daftar
+  transaksi, stok masuk/opname, detail riwayat barang, dan arus kas mengambil
+  halaman langsung dari SQLite. Laporan dan ekspor membaca snapshot konsisten
+  hanya untuk rentang tanggal yang dipilih; neraca memakai agregasi SQLite.
+- Riwayat penjualan customer/dokter juga difilter dan dipaginasi di server;
+  endpoint daftar lama tanpa batas ditutup. Detail hingga 100 barang dapat
+  dimuat batch dalam maksimal tujuh query.
+- Pemindahan dan backup database desktop memakai SQLite backup API agar isi WAL
+  ikut dalam snapshot.
+
+Pemeriksaan proyek:
+
+```bash
+npm run lint
+npm run test:storage
+npm run test:multi-unit
+npm run test:unit-sync
+npm run test:pos-autocomplete
+npm run test:report-pdf
+npm run test:inventory-operations
+npm run test:inventory-crash
+npm run test:api-idempotency
+npm run test:medicine-search-performance
+npm run test:catalog-data-volume
+```

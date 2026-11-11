@@ -32,10 +32,11 @@ import {
   ArrowDownRight,
   ChevronDown
 } from 'lucide-react';
-import { CashFlowType } from '../types';
+import type { CashFlow, CashFlowType, Transaction } from '../types';
 import { getPrimaryUnit, medicineBaseUnitName, transactionItemBaseDisplayLabel, transactionItemBaseQuantity, transactionItemCost, transactionItemDisplayLabel, transactionItemPackageLabel, transactionItemPriceTypeLabel, transactionItemSalePrice } from '../utils/unitConversion';
-import { buildAuditExportModel, loadAuditFilterState, updateAuditFilterState, type AuditBookDateRange, type AuditExportScope } from '../utils/reportExport';
+import { buildAuditExportModel, financePeriodRange, loadAuditFilterState, updateAuditFilterState, type AuditBookDateRange, type AuditExportScope } from '../utils/reportExport';
 import { downloadAuditPdf } from '../utils/reportPdf';
+import { getCashFlowPage, getFinanceSummary, getReportDataSnapshot, getTransactionPage, type CashFlowPage, type FinanceSummary, type TransactionPage } from '../services/api';
 
 const PaginationControls = ({ currentPage, totalPages, onPageChange, totalItems, itemsPerPage }: { currentPage: number, totalPages: number, onPageChange: (p: number) => void, totalItems: number, itemsPerPage: number }) => {
   if (totalPages <= 1) return null;
@@ -69,9 +70,6 @@ export const FinancesView: React.FC = () => {
     medicines,
     customers,
     doctors,
-    transactions,
-    cashFlows,
-    stockHistory,
     addCashFlow,
     deleteCashFlow,
     settings,
@@ -82,6 +80,35 @@ export const FinancesView: React.FC = () => {
   const savedAuditFilters = loadAuditFilterState();
   const financeToday = getWIBDateString();
   const financeFirstDay = `${financeToday.slice(0, 8)}01`;
+
+  const [activeTab, setActiveTab] = useState<'neraca' | 'laporan' | 'aruskas'>(savedAuditFilters.finances.activeTab);
+  const [deletingCashFlowId, setDeletingCashFlowId] = useState<string | null>(null);
+  const [isDeletingCashFlow, setIsDeletingCashFlow] = useState(false);
+  const [isExporting, setIsExporting] = useState(false);
+  const [exportError, setExportError] = useState<string | null>(null);
+
+  // Balance Sheet Detail Modal State
+  const [selectedBalanceDetail, setSelectedBalanceDetail] = useState<'kas' | 'persediaan' | 'modal' | 'laba' | null>(null);
+  const [isEditingInitialCapital, setIsEditingInitialCapital] = useState(false);
+  const [initialCapitalInput, setInitialCapitalInput] = useState(String(settings.initialCapital ?? 50000000));
+
+  // Date filter for reports
+  const [reportPeriod, setReportPeriod] = useState<'semua' | 'hari_ini' | 'kemarin' | 'bulan_ini' | 'bulan_lalu' | 'tahun_ini' | 'kustom'>(savedAuditFilters.finances.reportPeriod as 'semua' | 'hari_ini' | 'kemarin' | 'bulan_ini' | 'bulan_lalu' | 'tahun_ini' | 'kustom');
+  const [customStartDate, setCustomStartDate] = useState<string>(savedAuditFilters.finances.customStartDate || financeFirstDay);
+  const [customEndDate, setCustomEndDate] = useState<string>(savedAuditFilters.finances.customEndDate || financeToday);
+
+  const [transactions, setTransactions] = useState<Transaction[]>([]);
+  const [reportCashFlows, setReportCashFlows] = useState<CashFlow[]>([]);
+  const [financeSummary, setFinanceSummary] = useState<FinanceSummary | null>(null);
+  const [periodDataLoading, setPeriodDataLoading] = useState(false);
+  const [financeDataError, setFinanceDataError] = useState<string | null>(null);
+  const [cashFlowRefresh, setCashFlowRefresh] = useState(0);
+  const [arusKasPageData, setArusKasPageData] = useState<CashFlowPage | null>(null);
+  const [cashFlowModalPageData, setCashFlowModalPageData] = useState<CashFlowPage | null>(null);
+  const [capitalFlowPageData, setCapitalFlowPageData] = useState<CashFlowPage | null>(null);
+  const [cashPosPageData, setCashPosPageData] = useState<TransactionPage | null>(null);
+  const [cashFlowPageError, setCashFlowPageError] = useState<string | null>(null);
+  const [reportRefresh, setReportRefresh] = useState(0);
 
   const transactionLabels = useMemo(
     () => new Map(transactions.map(transaction => [transaction.id, transaction.trxNo || transaction.id])),
@@ -94,34 +121,42 @@ export const FinancesView: React.FC = () => {
     });
     return displayed;
   };
-
   const uniqueLabels = (values: string[]) => Array.from(new Set(values.filter(Boolean)));
-  const getTransactionPriceTypeLabels = (transaction: (typeof transactions)[number]) => uniqueLabels(
+  const getTransactionPriceTypeLabels = (transaction: Transaction) => uniqueLabels(
     transaction.items.map(item => transactionItemPriceTypeLabel(
       item,
       medicines.find(m => m.id === item.medicineId || m.name === item.medicineName),
     )),
   );
-  const getMedicineTransactions = (medicine: (typeof medicines)[number]) => transactions.filter(
-    transaction => transaction.status === 'Selesai' && transaction.items.some(
-      item => item.medicineId === medicine.id || item.medicineName === medicine.name,
-    ),
+
+  const reportPeriodRange = useMemo(
+    () => financePeriodRange({ ...savedAuditFilters.finances, reportPeriod, customStartDate, customEndDate }) ?? ['0001-01-01', financeToday],
+    [reportPeriod, customStartDate, customEndDate, financeToday],
   );
 
-  const [activeTab, setActiveTab] = useState<'neraca' | 'laporan' | 'aruskas'>(savedAuditFilters.finances.activeTab);
-  const [deletingCashFlowId, setDeletingCashFlowId] = useState<string | null>(null);
-  const [isExporting, setIsExporting] = useState(false);
-  const [exportError, setExportError] = useState<string | null>(null);
-  
-  // Balance Sheet Detail Modal State
-  const [selectedBalanceDetail, setSelectedBalanceDetail] = useState<'kas' | 'persediaan' | 'modal' | 'laba' | null>(null);
-  const [isEditingInitialCapital, setIsEditingInitialCapital] = useState(false);
-  const [initialCapitalInput, setInitialCapitalInput] = useState(String(settings.initialCapital ?? 50000000));
-  
-  // Date filter for reports
-  const [reportPeriod, setReportPeriod] = useState<'semua' | 'hari_ini' | 'kemarin' | 'bulan_ini' | 'bulan_lalu' | 'tahun_ini' | 'kustom'>(savedAuditFilters.finances.reportPeriod as 'semua' | 'hari_ini' | 'kemarin' | 'bulan_ini' | 'bulan_lalu' | 'tahun_ini' | 'kustom');
-  const [customStartDate, setCustomStartDate] = useState<string>(savedAuditFilters.finances.customStartDate || financeFirstDay);
-  const [customEndDate, setCustomEndDate] = useState<string>(savedAuditFilters.finances.customEndDate || financeToday);
+  useEffect(() => {
+    let active = true;
+    getFinanceSummary().then(summary => { if (active) setFinanceSummary(summary); })
+      .catch(error => { if (active) setFinanceDataError(error instanceof Error ? error.message : String(error)); });
+    return () => { active = false; };
+  }, [currentUser?.id, cashFlowRefresh]);
+
+  useEffect(() => {
+    let active = true;
+    setPeriodDataLoading(true);
+    setFinanceDataError(null);
+    setTransactions([]);
+    setReportCashFlows([]);
+    Promise.all([getReportDataSnapshot(reportPeriodRange[0], reportPeriodRange[1], false)])
+      .then(([snapshot]) => {
+        if (!active) return;
+        setTransactions(snapshot.transactions);
+        setReportCashFlows(snapshot.cashFlows);
+      })
+      .catch(error => { if (active) setFinanceDataError(error instanceof Error ? error.message : String(error)); })
+      .finally(() => { if (active) setPeriodDataLoading(false); });
+    return () => { active = false; };
+  }, [reportPeriodRange[0], reportPeriodRange[1], currentUser?.id, reportRefresh]);
 
   // Laba Rugi Detail Modal & Print Modal State
   const [selectedIncomeDetail, setSelectedIncomeDetail] = useState<'penjualan' | 'hpp' | 'beban' | 'pemasukan_lain' | 'laba_bersih' | null>(null);
@@ -152,6 +187,41 @@ export const FinancesView: React.FC = () => {
   useEffect(() => {
     setArusKasPage(1);
   }, [cashFlowSearch, cashFlowTypeFilter, cashFlowDatePreset, cashFlowStartDate, cashFlowEndDate]);
+
+  useEffect(() => {
+    let active = true;
+    setCashFlowPageError(null);
+    const dates = cashFlowDatePreset === 'semua' ? {} : { from: cashFlowStartDate, to: cashFlowEndDate };
+    getCashFlowPage({
+      ...dates,
+      type: cashFlowTypeFilter === 'Semua' ? 'all' : cashFlowTypeFilter,
+      search: cashFlowSearch,
+      page: arusKasPage,
+      pageSize: ITEMS_PER_PAGE,
+    }).then(page => { if (active) setArusKasPageData(page); })
+      .catch(error => { if (active) setCashFlowPageError(error instanceof Error ? error.message : String(error)); });
+    return () => { active = false; };
+  }, [cashFlowDatePreset, cashFlowStartDate, cashFlowEndDate, cashFlowTypeFilter, cashFlowSearch, arusKasPage, cashFlowRefresh, currentUser?.id]);
+
+  useEffect(() => {
+    if (!selectedBalanceDetail) return;
+    let active = true;
+    setCashFlowPageError(null);
+    const requests: Promise<unknown>[] = [];
+    if (selectedBalanceDetail === 'kas') {
+      requests.push(getTransactionPage({ status: 'Selesai', itemType: 'obat', page: modalPage, pageSize: ITEMS_PER_PAGE })
+        .then(page => { if (active) setCashPosPageData(page); }));
+      requests.push(getCashFlowPage({ page: modalPage, pageSize: ITEMS_PER_PAGE })
+        .then(page => { if (active) setCashFlowModalPageData(page); }));
+    } else if (selectedBalanceDetail === 'modal') {
+      requests.push(getCashFlowPage({ capital: 1, page: modalPage, pageSize: ITEMS_PER_PAGE })
+        .then(page => { if (active) setCapitalFlowPageData(page); }));
+    }
+    Promise.all(requests).catch(error => {
+      if (active) setCashFlowPageError(error instanceof Error ? error.message : String(error));
+    });
+    return () => { active = false; };
+  }, [selectedBalanceDetail, modalPage, currentUser?.id, cashFlowRefresh]);
 
   const handleCashFlowPresetChange = (preset: 'semua' | 'hari_ini' | '7_hari' | '30_hari' | 'bulan_ini' | 'kustom') => {
     setCashFlowDatePreset(preset);
@@ -229,32 +299,24 @@ export const FinancesView: React.FC = () => {
   const balanceSheetData = useMemo(() => {
     // 4. Ekuitas / Modal
     const baseInitialModal = settings.initialCapital ?? 50000000;
-    const additionalCapital = cashFlows
-      .filter(cf => cf.type === 'Pemasukan' && (cf.category === 'Suntikan Modal' || cf.note.toLowerCase().includes('modal') || cf.note.toLowerCase().includes('suntikan')))
-      .reduce((sum, cf) => sum + cf.amount, 0);
+    const lifetime = financeSummary?.lifetime;
+    const additionalCapital = lifetime?.additional_capital ?? 0;
 
     const modalDisetor = baseInitialModal + additionalCapital;
 
-    const completedTransactions = transactions.filter(t => t.status === 'Selesai');
-
-    const totalSalesObat = completedTransactions.reduce((sum, t) => sum + getTrxObatTotal(t), 0);
-    const totalSalesNonObat = completedTransactions.reduce((sum, t) => sum + getTrxNonObatTotal(t), 0);
+    const totalSalesObat = lifetime?.sales_obat ?? 0;
+    const totalSalesNonObat = lifetime?.sales_non_obat ?? 0;
     const totalSalesCombined = totalSalesObat + totalSalesNonObat;
 
-    const totalHPPObat = completedTransactions.reduce((sum, t) => sum + getTrxObatCost(t), 0);
-    const totalHPPNonObat = completedTransactions.reduce((sum, t) => sum + getTrxNonObatCost(t), 0);
+    const totalHPPObat = lifetime?.hpp_obat ?? 0;
+    const totalHPPNonObat = lifetime?.hpp_non_obat ?? 0;
     const totalHPPCombined = totalHPPObat + totalHPPNonObat;
 
     // EXCLUDE Non-Obat sales & inventory from main Balance Sheet (Requirement 5)
     const totalSalesNeraca = totalSalesObat;
 
-    const totalExpenses = cashFlows
-      .filter(cf => cf.type === 'Pengeluaran')
-      .reduce((sum, cf) => sum + cf.amount, 0);
-
-    const totalPemasukanLain = cashFlows
-      .filter(cf => cf.type === 'Pemasukan')
-      .reduce((sum, cf) => sum + cf.amount, 0);
+    const totalExpenses = lifetime?.expenses ?? 0;
+    const totalPemasukanLain = lifetime?.income ?? 0;
 
     // 2. Persediaan Obat (Valuasi Stok Obat Saja)
     const totalValuasiStok = medicines
@@ -301,60 +363,12 @@ export const FinancesView: React.FC = () => {
       totalEkuitas,
       isBalanced
     };
-  }, [transactions, cashFlows, medicines, doctors, settings]);
+  }, [financeSummary, medicines, settings]);
 
   // --- REPORT COMPUTATION ---
   const reportData = useMemo(() => {
-    const today = new Date();
-    const todayStr = getWIBDateString();
-
-    const yesterday = new Date();
-    yesterday.setDate(today.getDate() - 1);
-    const yesterdayStr = `${yesterday.getFullYear()}-${String(yesterday.getMonth() + 1).padStart(2, '0')}-${String(yesterday.getDate()).padStart(2, '0')}`;
-
-    const currentMonth = today.getMonth();
-    const currentYear = today.getFullYear();
-
-    const lastMonthDate = new Date(currentYear, currentMonth - 1, 1);
-    const lastMonth = lastMonthDate.getMonth();
-    const lastMonthYear = lastMonthDate.getFullYear();
-
-    const isDateInPeriod = (dateStr: string) => {
-      if (!dateStr) return false;
-      if (reportPeriod === 'semua') return true;
-      if (reportPeriod === 'hari_ini') return dateStr.startsWith(todayStr);
-      if (reportPeriod === 'kemarin') return dateStr.startsWith(yesterdayStr);
-      if (reportPeriod === 'bulan_ini') {
-        const d = new Date(dateStr);
-        return d.getMonth() === currentMonth && d.getFullYear() === currentYear;
-      }
-      if (reportPeriod === 'bulan_lalu') {
-        const d = new Date(dateStr);
-        return d.getMonth() === lastMonth && d.getFullYear() === lastMonthYear;
-      }
-      if (reportPeriod === 'tahun_ini') {
-        const d = new Date(dateStr);
-        return d.getFullYear() === currentYear;
-      }
-      if (reportPeriod === 'kustom') {
-        const dStr = dateStr.substring(0, 10);
-        if (customStartDate && dStr < customStartDate) return false;
-        if (customEndDate && dStr > customEndDate) return false;
-        return true;
-      }
-      return true;
-    };
-
-    // Filter transactions
-    const filteredTransactions = transactions.filter(trx => {
-      if (trx.status !== 'Selesai') return false;
-      return isDateInPeriod(trx.date);
-    });
-
-    // Filter cash flows
-    const filteredCashFlows = cashFlows.filter(cf => {
-      return isDateInPeriod(cf.date);
-    });
+    const filteredTransactions = transactions.filter(trx => trx.status === 'Selesai');
+    const filteredCashFlows = reportCashFlows;
 
     // Calculate Pendapatan (Penjualan)
     const totalPenjualanObat = filteredTransactions.reduce((sum, trx) => sum + getTrxObatTotal(trx), 0);
@@ -472,72 +486,43 @@ export const FinancesView: React.FC = () => {
       hppRatioPct,
       opexRatioPct
     };
-  }, [transactions, cashFlows, medicines, reportPeriod, customStartDate, customEndDate]);
+  }, [transactions, reportCashFlows, medicines]);
 
   // --- CASH FLOW COMPUTATION ---
-  const filteredArusKas = useMemo(() => {
-    return cashFlows
-      .filter(cf => cashFlowTypeFilter === 'Semua' || cf.type === cashFlowTypeFilter)
-      .filter(cf => 
-        cf.note.toLowerCase().includes(cashFlowSearch.toLowerCase()) || 
-        cf.category.toLowerCase().includes(cashFlowSearch.toLowerCase())
-      )
-      .filter(cf => {
-        if (cashFlowDatePreset === 'semua') return true;
-        const cfDateStr = cf.date.substring(0, 10);
-        if (cashFlowStartDate && cfDateStr < cashFlowStartDate) return false;
-        if (cashFlowEndDate && cfDateStr > cashFlowEndDate) return false;
-        return true;
-      })
-      .sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
-  }, [cashFlows, cashFlowSearch, cashFlowTypeFilter, cashFlowDatePreset, cashFlowStartDate, cashFlowEndDate]);
+  const filteredArusKas = arusKasPageData?.rows ?? [];
+  const cashFlowSummary = {
+    totalPemasukan: arusKasPageData?.summary.income ?? 0,
+    totalPengeluaran: arusKasPageData?.summary.expenses ?? 0,
+    netCashFlow: arusKasPageData?.summary.net ?? 0,
+  };
 
-  const paginatedArusKas = filteredArusKas.slice((arusKasPage - 1) * ITEMS_PER_PAGE, arusKasPage * ITEMS_PER_PAGE);
-
-  const cashFlowSummary = useMemo(() => {
-    const totalPemasukan = filteredArusKas
-      .filter(cf => cf.type === 'Pemasukan')
-      .reduce((sum, cf) => sum + cf.amount, 0);
-    const totalPengeluaran = filteredArusKas
-      .filter(cf => cf.type === 'Pengeluaran')
-      .reduce((sum, cf) => sum + cf.amount, 0);
-    const netCashFlow = totalPemasukan - totalPengeluaran;
-    return { totalPemasukan, totalPengeluaran, netCashFlow };
-  }, [filteredArusKas]);
-
-  const handleSaveCashFlow = (e: React.FormEvent) => {
+  const handleSaveCashFlow = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!cashFlowAmount || Number(cashFlowAmount) <= 0) return;
     if (!cashFlowNote.trim()) return;
 
-    addCashFlow({
-      type: cashFlowType,
-      category: cashFlowCategory,
-      amount: Number(cashFlowAmount),
-      note: cashFlowNote
-    });
-
-    setIsCashFlowModalOpen(false);
-    setCashFlowAmount('');
-    setCashFlowNote('');
-    setCashFlowCategory('Operasional');
+    try {
+      await addCashFlow({ type: cashFlowType, category: cashFlowCategory, amount: Number(cashFlowAmount), note: cashFlowNote });
+      setCashFlowRefresh(value => value + 1);
+      setIsCashFlowModalOpen(false);
+      setCashFlowAmount('');
+      setCashFlowNote('');
+      setCashFlowCategory('Operasional');
+    } catch (error) {
+      setCashFlowPageError(error instanceof Error ? error.message : String(error));
+    }
   };
 
   // --- MODAL PAGINATION COMPUTATIONS ---
-  // 1. Kas (POS Transactions)
-  const kasPosTransactions = useMemo(() => transactions.filter(t => t.status === 'Selesai' && getTrxObatTotal(t) > 0), [transactions]);
-  const paginatedKasPosTransactions = kasPosTransactions.slice((modalPage - 1) * ITEMS_PER_PAGE, modalPage * ITEMS_PER_PAGE);
-
-  // 2. Kas (Cash Flows)
-  const paginatedCashFlows = cashFlows.slice((modalPage - 1) * ITEMS_PER_PAGE, modalPage * ITEMS_PER_PAGE);
+  const paginatedKasPosTransactions = cashPosPageData?.rows ?? [];
+  const paginatedCashFlows = cashFlowModalPageData?.rows ?? [];
 
   // 3. Persediaan Obat
   const persediaanObat = useMemo(() => medicines.filter(m => (m.itemType || 'obat') === 'obat'), [medicines]);
   const paginatedPersediaanObat = persediaanObat.slice((modalPage - 1) * ITEMS_PER_PAGE, modalPage * ITEMS_PER_PAGE);
 
   // 4. Modal Disetor
-  const modalDisetorList = useMemo(() => cashFlows.filter(cf => cf.type === 'Pemasukan' && (cf.category === 'Suntikan Modal' || cf.note.toLowerCase().includes('modal') || cf.note.toLowerCase().includes('suntikan'))), [cashFlows]);
-  const paginatedModalDisetorList = modalDisetorList.slice((modalPage - 1) * ITEMS_PER_PAGE, modalPage * ITEMS_PER_PAGE);
+  const paginatedModalDisetorList = capitalFlowPageData?.rows ?? [];
 
   // 5. Penjualan Kotor
   const paginatedFilteredTransactions = reportData.filteredTransactions.slice((modalPage - 1) * ITEMS_PER_PAGE, modalPage * ITEMS_PER_PAGE);
@@ -572,18 +557,23 @@ export const FinancesView: React.FC = () => {
     setIsExporting(true);
     try {
       const filters = updateAuditFilterState({ finances: financeFilterSnapshot() });
+      const selectedRange = financePeriodRange({ ...filters.finances, reportPeriod, customStartDate, customEndDate });
+      const range = scope === 'audit-book' && auditBookDateRange
+        ? { from: auditBookDateRange.startDate, to: auditBookDateRange.endDate }
+        : { from: selectedRange?.[0] ?? '0001-01-01', to: selectedRange?.[1] ?? financeToday };
+      const snapshot = await getReportDataSnapshot(range.from, range.to);
       const model = buildAuditExportModel({
         scope,
         auditBookDateRange,
         financeTab: activeTab,
         settings,
         currentUser: currentUser || { name: 'Sistem', username: 'sistem', role: 'admin' },
-        transactions,
+        transactions: snapshot.transactions,
         customers,
         doctors,
         medicines,
-        stockHistory,
-        cashFlows,
+        stockHistory: snapshot.stockHistory,
+        cashFlows: snapshot.cashFlows,
         filters,
       });
       await downloadAuditPdf(model, logoImg);
@@ -620,6 +610,12 @@ export const FinancesView: React.FC = () => {
           message={exportError}
           onDismiss={() => setExportError(null)}
         />
+      )}
+      {(financeDataError || cashFlowPageError) && (
+        <InlineNotice message={financeDataError || cashFlowPageError || 'Gagal memuat data finansial.'} />
+      )}
+      {periodDataLoading && activeTab === 'laporan' && (
+        <InlineNotice message="Memuat transaksi dan arus kas untuk rentang laporan..." tone="info" />
       )}
 
       {/* Tabs */}
@@ -1328,7 +1324,7 @@ export const FinancesView: React.FC = () => {
                       </td>
                     </tr>
                   ) : (
-                    paginatedArusKas.map(cf => (
+                    filteredArusKas.map(cf => (
                       <tr key={cf.id} className="hover:bg-slate-50 transition-colors">
                         <td className="py-3 px-4 text-slate-700">{formatDateTime(cf.date)}</td>
                         <td className="py-3 px-4">
@@ -1366,9 +1362,9 @@ export const FinancesView: React.FC = () => {
             
             <PaginationControls
               currentPage={arusKasPage}
-              totalPages={Math.ceil(filteredArusKas.length / ITEMS_PER_PAGE)}
+              totalPages={Math.ceil((arusKasPageData?.total ?? 0) / ITEMS_PER_PAGE)}
               onPageChange={setArusKasPage}
-              totalItems={filteredArusKas.length}
+              totalItems={arusKasPageData?.total ?? 0}
               itemsPerPage={ITEMS_PER_PAGE}
             />
           </div>
@@ -1540,7 +1536,7 @@ export const FinancesView: React.FC = () => {
                 <div className="space-y-4">
                   <div>
                     <h5 className="font-bold text-slate-800 text-sm mb-2">
-                      1. Sumber dari Penjualan POS Obat Selesai ({kasPosTransactions.length} transaksi - non-obat dikecualikan)
+                      1. Sumber dari Penjualan POS Obat Selesai ({cashPosPageData?.total ?? 0} transaksi - non-obat dikecualikan)
                     </h5>
                     <div className="border border-slate-200 rounded-xl overflow-hidden flex flex-col">
                       <table className="w-full text-left text-xs">
@@ -1572,16 +1568,16 @@ export const FinancesView: React.FC = () => {
                       </table>
                       <PaginationControls
                         currentPage={modalPage}
-                        totalPages={Math.ceil(kasPosTransactions.length / ITEMS_PER_PAGE)}
+                        totalPages={Math.ceil((cashPosPageData?.total ?? 0) / ITEMS_PER_PAGE)}
                         onPageChange={setModalPage}
-                        totalItems={kasPosTransactions.length}
+                        totalItems={cashPosPageData?.total ?? 0}
                         itemsPerPage={ITEMS_PER_PAGE}
                       />
                     </div>
                   </div>
 
                   <div>
-                    <h5 className="font-bold text-slate-800 text-sm mb-2">2. Sumber dari Log Arus Kas ({cashFlows.length} catatan)</h5>
+                    <h5 className="font-bold text-slate-800 text-sm mb-2">2. Sumber dari Log Arus Kas ({cashFlowModalPageData?.total ?? 0} catatan)</h5>
                     <div className="border border-slate-200 rounded-xl overflow-hidden flex flex-col mt-4">
                       <table className="w-full text-left text-xs">
                         <thead className="bg-slate-50 text-slate-600 border-b border-slate-200">
@@ -1619,9 +1615,9 @@ export const FinancesView: React.FC = () => {
                       </table>
                       <PaginationControls
                         currentPage={modalPage}
-                        totalPages={Math.ceil(cashFlows.length / ITEMS_PER_PAGE)}
+                        totalPages={Math.ceil((cashFlowModalPageData?.total ?? 0) / ITEMS_PER_PAGE)}
                         onPageChange={setModalPage}
-                        totalItems={cashFlows.length}
+                        totalItems={cashFlowModalPageData?.total ?? 0}
                         itemsPerPage={ITEMS_PER_PAGE}
                       />
                     </div>
@@ -1658,8 +1654,6 @@ export const FinancesView: React.FC = () => {
                               <tr key={m.id} className="hover:bg-slate-50">
                                 <td className="py-2.5 px-3 font-bold text-slate-800">
                                   {m.name}
-                                  <span className="block text-[10px] text-slate-500 font-normal mt-0.5">Customer: <strong className="text-slate-700">{uniqueLabels(getMedicineTransactions(m).map(formatTransactionCustomer)).join(', ') || '-'}</strong></span>
-                                  <span className="block text-[10px] text-slate-500 font-normal">Jenis harga: <strong className="text-slate-700">{uniqueLabels(getMedicineTransactions(m).flatMap(getTransactionPriceTypeLabels)).join(', ') || '-'}</strong></span>
                                 </td>
                                 <td className="py-2.5 px-3 text-slate-500">{m.noBatch || '-'}</td>
                                 <td className="py-2.5 px-3 text-slate-600">{m.category}</td>
@@ -1778,9 +1772,9 @@ export const FinancesView: React.FC = () => {
                       </table>
                       <PaginationControls
                         currentPage={modalPage}
-                        totalPages={Math.ceil(modalDisetorList.length / ITEMS_PER_PAGE)}
+                        totalPages={Math.ceil((capitalFlowPageData?.total ?? 0) / ITEMS_PER_PAGE)}
                         onPageChange={setModalPage}
-                        totalItems={modalDisetorList.length}
+                        totalItems={capitalFlowPageData?.total ?? 0}
                         itemsPerPage={ITEMS_PER_PAGE}
                       />
                     </div>
@@ -2256,13 +2250,22 @@ export const FinancesView: React.FC = () => {
                 Batal
               </button>
               <button
-                onClick={() => {
-                  deleteCashFlow(deletingCashFlowId);
-                  setDeletingCashFlowId(null);
+                disabled={isDeletingCashFlow}
+                onClick={async () => {
+                  setIsDeletingCashFlow(true);
+                  try {
+                    await deleteCashFlow(deletingCashFlowId);
+                    setCashFlowRefresh(value => value + 1);
+                    setDeletingCashFlowId(null);
+                  } catch (error) {
+                    setCashFlowPageError(error instanceof Error ? error.message : String(error));
+                  } finally {
+                    setIsDeletingCashFlow(false);
+                  }
                 }}
-                className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold"
+                className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 disabled:opacity-60 text-white text-xs font-bold"
               >
-                Ya, Hapus Catatan
+                {isDeletingCashFlow ? 'Menghapus...' : 'Ya, Hapus Catatan'}
               </button>
             </div>
           </div>

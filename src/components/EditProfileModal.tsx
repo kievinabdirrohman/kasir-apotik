@@ -44,7 +44,7 @@ export const EditProfileModal: React.FC<EditProfileModalProps> = ({ isOpen, onCl
 
   const strength = getPasswordStrengthScore(newPassword);
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMsg('');
     setSuccessMsg('');
@@ -75,7 +75,7 @@ export const EditProfileModal: React.FC<EditProfileModalProps> = ({ isOpen, onCl
 
     setIsSubmitting(true);
 
-    const res = updateProfile({
+    const res = await updateProfile({
       name,
       username,
       phone,

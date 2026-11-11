@@ -15,6 +15,14 @@ const REQUIRED_TABLES = [
   'transaction_items',
   'stock_history',
   'cash_flows',
+  'medicine_units',
+  'medicine_customer_prices',
+  'medicine_unit_customer_prices',
+  'medicine_custom_prices',
+  'medicine_custom_price_customers',
+  'inventory_operations',
+  'auth_sessions',
+  'transaction_counters',
 ];
 
 export interface StorageLocationInfo {
@@ -101,11 +109,12 @@ function databaseCounts(database: Database.Database): Record<string, number> {
   }));
 }
 
-export function copyAndVerifyDatabase(sourcePath: string, targetPath: string): StorageCopyVerification {
-  fs.copyFileSync(sourcePath, targetPath);
-  const source = new Database(sourcePath, { readonly: true });
-  const target = new Database(targetPath, { readonly: true });
+export async function copyAndVerifyDatabase(sourcePath: string, targetPath: string): Promise<StorageCopyVerification> {
+  const source = new Database(sourcePath);
+  let target: Database.Database | null = null;
   try {
+    await source.backup(targetPath);
+    target = new Database(targetPath, { readonly: true });
     const sourceCounts = databaseCounts(source);
     const targetCounts = databaseCounts(target);
     const integrity = String(target.pragma('integrity_check', { simple: true }));
@@ -115,7 +124,7 @@ export function copyAndVerifyDatabase(sourcePath: string, targetPath: string): S
     }
     return { counts: targetCounts, integrity };
   } finally {
-    target.close();
+    target?.close();
     source.close();
   }
 }

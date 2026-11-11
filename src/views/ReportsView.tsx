@@ -7,6 +7,8 @@ import { formatRupiah, formatDate, formatDateTime, formatTransactionCustomer, ge
 import { medicineBaseUnitName, transactionItemBaseDisplayLabel, transactionItemBaseQuantity, transactionItemCost, transactionItemDisplayLabel, transactionItemPackageLabel, transactionItemPriceTypeLabel, transactionItemSalePrice } from '../utils/unitConversion';
 import { buildAuditExportModel, loadAuditFilterState, updateAuditFilterState, type AuditBookDateRange, type AuditExportScope } from '../utils/reportExport';
 import { downloadAuditPdf } from '../utils/reportPdf';
+import type { Transaction } from '../types';
+import { getReportDataSnapshot, getStockHistoryPage, getTransactionPage, getTransactionRange, type StockHistoryPage, type TransactionPage } from '../services/api';
 import {
   FileSpreadsheet,
   Printer,
@@ -70,12 +72,9 @@ interface ReportsViewProps {
 
 export const ReportsView: React.FC<ReportsViewProps> = ({ initialTab = 'penjualan' }) => {
   const {
-    transactions,
     customers,
     doctors,
     medicines,
-    stockHistory,
-    cashFlows,
     settings,
     currentUser,
     setActiveTab,
@@ -145,6 +144,12 @@ export const ReportsView: React.FC<ReportsViewProps> = ({ initialTab = 'penjuala
   const [selectedTrxDetail, setSelectedTrxDetail] = useState<any | null>(null);
   const [selectedMedicineDetail, setSelectedMedicineDetail] = useState<any | null>(null);
   const [selectedExpiredDetail, setSelectedExpiredDetail] = useState<any | null>(null);
+  const [transactions, setTransactions] = useState<Transaction[]>([]);
+  const [transactionsLoading, setTransactionsLoading] = useState(false);
+  const [transactionsError, setTransactionsError] = useState<string | null>(null);
+  const [medicineTransactionPageData, setMedicineTransactionPageData] = useState<TransactionPage | null>(null);
+  const [medicineHistoryPageData, setMedicineHistoryPageData] = useState<StockHistoryPage | null>(null);
+  const [medicineDetailLoadError, setMedicineDetailLoadError] = useState<string | null>(null);
 
   // Pagination States
   const [penjualanPage, setPenjualanPage] = useState(1);
@@ -177,6 +182,47 @@ export const ReportsView: React.FC<ReportsViewProps> = ({ initialTab = 'penjuala
     setModalMedicineTrxPage(1);
     setModalMedicineHistoryPage(1);
   }, [selectedMedicineDetail]);
+
+  useEffect(() => {
+    const transactionTabs: ReportTabType[] = ['penjualan', 'customer', 'dokter', 'pajak_ppn', 'produk_obat', 'produk_non_obat'];
+    if (!transactionTabs.includes(activeReportTab) || !startDate || !endDate) {
+      setTransactions([]);
+      setTransactionsLoading(false);
+      return;
+    }
+    let active = true;
+    setTransactionsLoading(true);
+    setTransactionsError(null);
+    setTransactions([]);
+    getTransactionRange({ from: startDate, to: endDate, status: 'Selesai' })
+      .then(rows => { if (active) setTransactions(rows); })
+      .catch(error => { if (active) setTransactionsError(error instanceof Error ? error.message : String(error)); })
+      .finally(() => { if (active) setTransactionsLoading(false); });
+    return () => { active = false; };
+  }, [activeReportTab, startDate, endDate]);
+
+  useEffect(() => {
+    if (!selectedMedicineDetail) {
+      setMedicineTransactionPageData(null);
+      setMedicineHistoryPageData(null);
+      return;
+    }
+    let active = true;
+    setMedicineDetailLoadError(null);
+    setMedicineTransactionPageData(null);
+    setMedicineHistoryPageData(null);
+    Promise.all([
+      getTransactionPage({ medicineId: selectedMedicineDetail.id, status: 'Selesai', page: modalMedicineTrxPage, pageSize: MODAL_ITEMS_PER_PAGE }),
+      getStockHistoryPage({ medicineId: selectedMedicineDetail.id, page: modalMedicineHistoryPage, pageSize: MODAL_ITEMS_PER_PAGE }),
+    ]).then(([transactionPage, historyPage]) => {
+      if (!active) return;
+      setMedicineTransactionPageData(transactionPage);
+      setMedicineHistoryPageData(historyPage);
+    }).catch(error => {
+      if (active) setMedicineDetailLoadError(error instanceof Error ? error.message : String(error));
+    });
+    return () => { active = false; };
+  }, [selectedMedicineDetail?.id, modalMedicineTrxPage, modalMedicineHistoryPage]);
 
   useEffect(() => {
     setModalTrxItemsPage(1);
@@ -316,18 +362,22 @@ export const ReportsView: React.FC<ReportsViewProps> = ({ initialTab = 'penjuala
     setIsExporting(true);
     try {
       const filters = updateAuditFilterState({ reports: reportFilterSnapshot() });
+      const range = scope === 'audit-book' && auditBookDateRange
+        ? { from: auditBookDateRange.startDate, to: auditBookDateRange.endDate }
+        : { from: startDate, to: endDate };
+      const snapshot = await getReportDataSnapshot(range.from, range.to);
       const model = buildAuditExportModel({
         scope,
         auditBookDateRange,
         reportTab: activeReportTab,
         settings,
         currentUser: currentUser || { name: 'Sistem', username: 'sistem', role: 'admin' },
-        transactions,
+        transactions: snapshot.transactions,
         customers,
         doctors,
         medicines,
-        stockHistory,
-        cashFlows,
+        stockHistory: snapshot.stockHistory,
+        cashFlows: snapshot.cashFlows,
         filters,
       });
       await downloadAuditPdf(model, logoImg);
@@ -648,6 +698,8 @@ export const ReportsView: React.FC<ReportsViewProps> = ({ initialTab = 'penjuala
 
   return (
     <div className="space-y-6 pb-8">
+      {transactionsLoading && <div role="status" className="rounded-lg bg-blue-50 px-3 py-2 text-xs font-medium text-blue-700">Memuat transaksi pada rentang laporan…</div>}
+      {transactionsError && <InlineNotice tone="error" message={`Laporan tidak dapat dimuat: ${transactionsError}`} />}
       {/* Header */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
@@ -3984,10 +4036,12 @@ export const ReportsView: React.FC<ReportsViewProps> = ({ initialTab = 'penjuala
                     </span>
                   </div>
                   {(() => {
-                    const medTrxs = transactions.filter(t => t.status === 'Selesai' && t.items.some(i => i.medicineId === selectedMedicineDetail.id || i.medicineName === selectedMedicineDetail.name));
-                    const paginatedMedTrxs = medTrxs.slice((modalMedicineTrxPage - 1) * MODAL_ITEMS_PER_PAGE, modalMedicineTrxPage * MODAL_ITEMS_PER_PAGE);
+                    const medTrxs = medicineTransactionPageData?.rows ?? [];
+                    const total = medicineTransactionPageData?.total ?? 0;
 
-                    if (medTrxs.length === 0) {
+                    if (medicineDetailLoadError) return <div role="alert" className="p-4 text-xs text-rose-700">Gagal memuat riwayat barang: {medicineDetailLoadError}</div>;
+                    if (!medicineTransactionPageData) return <div role="status" className="p-4 text-xs text-slate-500">Memuat riwayat penjualan…</div>;
+                    if (total === 0) {
                       return <div className="p-6 text-center text-slate-400 text-xs font-medium">Belum ada riwayat transaksi penjualan tercatat untuk obat ini.</div>;
                     }
                     return (
@@ -4005,7 +4059,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({ initialTab = 'penjuala
                               </tr>
                             </thead>
                             <tbody className="divide-y divide-slate-100">
-                              {paginatedMedTrxs.map(t => {
+                              {medTrxs.map(t => {
                                 const item = t.items.find(i => i.medicineId === selectedMedicineDetail.id || i.medicineName === selectedMedicineDetail.name);
                                 return (
                                   <tr key={t.id} className="hover:bg-slate-50">
@@ -4030,9 +4084,9 @@ export const ReportsView: React.FC<ReportsViewProps> = ({ initialTab = 'penjuala
                         </div>
                         <PaginationControls
                           currentPage={modalMedicineTrxPage}
-                          totalPages={Math.ceil(medTrxs.length / MODAL_ITEMS_PER_PAGE)}
+                          totalPages={Math.ceil(total / MODAL_ITEMS_PER_PAGE)}
                           onPageChange={setModalMedicineTrxPage}
-                          totalItems={medTrxs.length}
+                          totalItems={total}
                           itemsPerPage={MODAL_ITEMS_PER_PAGE}
                         />
                       </div>
@@ -4049,10 +4103,12 @@ export const ReportsView: React.FC<ReportsViewProps> = ({ initialTab = 'penjuala
                     </span>
                   </div>
                   {(() => {
-                    const medHistory = (stockHistory || []).filter((h: any) => h.medicineId === selectedMedicineDetail.id || h.medicineName === selectedMedicineDetail.name);
-                    const paginatedMedHistory = medHistory.slice((modalMedicineHistoryPage - 1) * MODAL_ITEMS_PER_PAGE, modalMedicineHistoryPage * MODAL_ITEMS_PER_PAGE);
+                    const medHistory = medicineHistoryPageData?.rows ?? [];
+                    const total = medicineHistoryPageData?.total ?? 0;
 
-                    if (medHistory.length === 0) {
+                    if (medicineDetailLoadError) return <div role="alert" className="p-4 text-xs text-rose-700">Gagal memuat riwayat barang: {medicineDetailLoadError}</div>;
+                    if (!medicineHistoryPageData) return <div role="status" className="p-4 text-xs text-slate-500">Memuat mutasi stok…</div>;
+                    if (total === 0) {
                       return <div className="p-6 text-center text-slate-400 text-xs font-medium">Belum ada catatan mutasi stok tersimpan.</div>;
                     }
                     return (
@@ -4069,23 +4125,23 @@ export const ReportsView: React.FC<ReportsViewProps> = ({ initialTab = 'penjuala
                               </tr>
                             </thead>
                             <tbody className="divide-y divide-slate-100">
-                              {paginatedMedHistory.map((h: any, idx: number) => (
-                                <tr key={idx} className="hover:bg-slate-50">
+                              {medHistory.map((h: any) => (
+                                <tr key={h.id} className="hover:bg-slate-50">
                                   <td className="py-2 px-3 text-slate-600 font-medium">{formatDateTime(h.date)}</td>
                                   <td className="py-2 px-3">
                                     <span className={`px-2 py-0.5 rounded text-[10px] font-bold ${
-                                      h.type === 'RESTOCK' || h.type === 'MASUK' ? 'bg-emerald-100 text-emerald-800' :
-                                      h.type === 'PENJUALAN' || h.type === 'KELUAR' ? 'bg-blue-100 text-blue-800' : 'bg-slate-100 text-slate-700'
+                                      h.type === 'RESTOCK' || h.type === 'MASUK' || h.type === 'masuk' ? 'bg-emerald-100 text-emerald-800' :
+                                      h.type === 'PENJUALAN' || h.type === 'KELUAR' || h.type === 'keluar' ? 'bg-blue-100 text-blue-800' : 'bg-slate-100 text-slate-700'
                                     }`}>
                                       {h.type}
                                     </span>
                                   </td>
-                                  <td className="py-2 px-3 text-center font-bold">{h.changeQty > 0 ? `+${h.changeQty}` : h.changeQty}</td>
-                                  <td className="py-2 px-3 text-center font-mono font-bold text-slate-900">{h.finalStock ?? '-'}</td>
+                                  <td className="py-2 px-3 text-center font-bold">{h.amount > 0 ? `+${h.amount}` : h.amount}</td>
+                                  <td className="py-2 px-3 text-center font-mono font-bold text-slate-900">{h.newStock ?? '-'}</td>
                                   <td className="py-2 px-3 text-slate-600 text-[11px]">
-                                    <strong>{h.user || 'Sistem'}</strong>: {h.notes || h.reason || '-'}
+                                    <strong>{h.user || 'Sistem'}</strong>: {h.note || '-'}
                                     {(() => {
-                                      const relatedTransaction = transactions.find(t => (h.note || h.notes || '').includes(t.trxNo));
+                                      const relatedTransaction = medicineTransactionPageData?.rows.find(t => h.transactionId === t.id || String(h.note || '').includes(t.trxNo));
                                       const relatedItems = relatedTransaction?.items.filter(item => item.medicineId === selectedMedicineDetail.id || item.medicineName === selectedMedicineDetail.name) || [];
                                       return (
                                         <span className="block text-[10px] text-slate-500 mt-0.5">
@@ -4101,9 +4157,9 @@ export const ReportsView: React.FC<ReportsViewProps> = ({ initialTab = 'penjuala
                         </div>
                         <PaginationControls
                           currentPage={modalMedicineHistoryPage}
-                          totalPages={Math.ceil(medHistory.length / MODAL_ITEMS_PER_PAGE)}
+                          totalPages={Math.ceil(total / MODAL_ITEMS_PER_PAGE)}
                           onPageChange={setModalMedicineHistoryPage}
-                          totalItems={medHistory.length}
+                          totalItems={total}
                           itemsPerPage={MODAL_ITEMS_PER_PAGE}
                         />
                       </div>

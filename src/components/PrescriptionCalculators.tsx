@@ -1,6 +1,8 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { useApp } from '../context/AppContext';
+import { getTransactionPage, type TransactionPage } from '../services/api';
 import { formatRupiah } from '../utils/formatters';
+import { InlineNotice } from './InlineNotice';
 import {
   Calculator,
   Percent,
@@ -19,13 +21,24 @@ import {
 } from 'lucide-react';
 
 export const PrescriptionCalculators: React.FC = () => {
-  const { transactions, medicines } = useApp();
+  const { medicines } = useApp();
+  const [transactionSummary, setTransactionSummary] = useState<TransactionPage['summary'] | null>(null);
+  const [transactionSummaryError, setTransactionSummaryError] = useState<string | null>(null);
 
-  // Completed transactions data for Live Auto-Fill
-  const completedTrxs = transactions.filter(t => t.status === 'Selesai');
-  const totalSalesLive = completedTrxs.reduce((sum, t) => sum + t.totalAmount, 0);
-  const prescriptionTrxsLive = completedTrxs.filter(t => t.isPrescription);
-  const prescriptionSalesLive = prescriptionTrxsLive.reduce((sum, t) => sum + t.totalAmount, 0);
+  useEffect(() => {
+    let active = true;
+    getTransactionPage({ status: 'Selesai', page: 1, pageSize: 1 })
+      .then(page => { if (active) setTransactionSummary(page.summary); })
+      .catch(error => {
+        if (active) setTransactionSummaryError(error instanceof Error ? error.message : String(error));
+      });
+    return () => { active = false; };
+  }, []);
+
+  const totalSalesLive = transactionSummary?.total_sales ?? 0;
+  const prescriptionSalesLive = transactionSummary?.prescription_sales ?? 0;
+  const completedCountLive = transactionSummary?.completed_count ?? 0;
+  const prescriptionCountLive = transactionSummary?.prescription_count ?? 0;
 
   // Generic medicines count for Live Auto-Fill
   const genericMedicinesLive = medicines.filter(m =>
@@ -85,8 +98,8 @@ export const PrescriptionCalculators: React.FC = () => {
       setC1PrescriptionSales(prescriptionSalesLive || 30000000);
       setC1TotalSales(totalSalesLive || 50000000);
     } else if (calcId === 5) {
-      setC5RacikanCount(prescriptionTrxsLive.length || 50);
-      setC5TotalPrescriptions(completedTrxs.length || 200);
+      setC5RacikanCount(prescriptionCountLive || 50);
+      setC5TotalPrescriptions(completedCountLive || 200);
     } else if (calcId === 7) {
       setC7GenericItems(genericMedicinesLive || 120);
       setC7TotalItems(totalMedicinesLive || 150);
@@ -150,6 +163,7 @@ export const PrescriptionCalculators: React.FC = () => {
 
   return (
     <div className="space-y-6">
+      {transactionSummaryError && <InlineNotice message={`Data transaksi untuk isi otomatis tidak dapat dimuat: ${transactionSummaryError}`} />}
       {/* Header Banner */}
       <div className="bg-gradient-to-r from-indigo-900 via-indigo-800 to-slate-900 text-white rounded-3xl p-5 sm:p-6 shadow-md relative overflow-hidden">
         <div className="relative z-10 space-y-2 max-w-3xl">

@@ -1,9 +1,10 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { useApp } from '../context/AppContext';
 import { Doctor } from '../types';
 import { PaginationControls } from '../components/PaginationControls';
 import { InlineNotice } from '../components/InlineNotice';
 import { formatRupiah, formatDateTime } from '../utils/formatters';
+import { getTransactionPage, type TransactionPage } from '../services/api';
 import {
   Stethoscope,
   Search,
@@ -25,7 +26,6 @@ export const DoctorsView: React.FC = () => {
     addDoctor,
     updateDoctor,
     deleteDoctor,
-    transactions,
     currentUser,
     setActiveTab,
   } = useApp();
@@ -41,9 +41,33 @@ export const DoctorsView: React.FC = () => {
   const [editingDoctor, setEditingDoctor] = useState<Doctor | null>(null);
   const [deletingDoctor, setDeletingDoctor] = useState<Doctor | null>(null);
   const [alertMessage, setAlertMessage] = useState<string | null>(null);
+  const [isSaving, setIsSaving] = useState(false);
+  const saveLockRef = useRef(false);
 
   // Detail modal for Doctor transactions
   const [selectedDocForRecap, setSelectedDocForRecap] = useState<Doctor | null>(null);
+  const [recapPage, setRecapPage] = useState(1);
+  const [recapData, setRecapData] = useState<TransactionPage | null>(null);
+  const [recapError, setRecapError] = useState<string | null>(null);
+  const RECAP_ITEMS_PER_PAGE = 10;
+
+  useEffect(() => {
+    setRecapPage(1);
+  }, [selectedDocForRecap?.id]);
+
+  useEffect(() => {
+    if (!selectedDocForRecap) {
+      setRecapData(null);
+      return;
+    }
+    let active = true;
+    setRecapData(null);
+    setRecapError(null);
+    getTransactionPage({ doctorId: selectedDocForRecap.id, page: recapPage, pageSize: RECAP_ITEMS_PER_PAGE })
+      .then(data => { if (active) setRecapData(data); })
+      .catch(error => { if (active) setRecapError(error instanceof Error ? error.message : String(error)); });
+    return () => { active = false; };
+  }, [selectedDocForRecap?.id, recapPage]);
 
   // Form states
   const [name, setName] = useState('');
@@ -68,29 +92,26 @@ export const DoctorsView: React.FC = () => {
     setIsFormOpen(true);
   };
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (saveLockRef.current) return;
     if (!name.trim()) {
       setAlertMessage('Mohon isi nama dokter yang valid.');
       return;
     }
     setAlertMessage(null);
-
-    if (editingDoctor) {
-      updateDoctor(editingDoctor.id, {
-        name,
-        phone,
-        status,
-      });
-    } else {
-      addDoctor({
-        name,
-        phone,
-        status,
-      });
+    saveLockRef.current = true;
+    setIsSaving(true);
+    try {
+      if (editingDoctor) await updateDoctor(editingDoctor.id, { name, phone, status });
+      else await addDoctor({ name, phone, status });
+      setIsFormOpen(false);
+    } catch (error) {
+      setAlertMessage(`Gagal menyimpan dokter: ${error instanceof Error ? error.message : String(error)}`);
+    } finally {
+      saveLockRef.current = false;
+      setIsSaving(false);
     }
-
-    setIsFormOpen(false);
   };
 
   const handleDelete = (doc: Doctor) => {
@@ -352,6 +373,7 @@ export const DoctorsView: React.FC = () => {
                 </h3>
                 <button
                   onClick={() => setIsFormOpen(false)}
+                  disabled={isSaving}
                   className="text-slate-400 hover:text-white p-1 rounded-lg"
                 >
                   <X className="w-5 h-5" />
@@ -359,7 +381,7 @@ export const DoctorsView: React.FC = () => {
               </div>
 
               <form onSubmit={handleSubmit} className="flex flex-col flex-1 min-h-0 overflow-hidden">
-                <div className="p-6 space-y-4 text-xs overflow-y-auto flex-1">
+                <fieldset disabled={isSaving} className="min-w-0 border-0 p-6 m-0 space-y-4 text-xs overflow-y-auto flex-1">
                   {alertMessage && (
                     <InlineNotice
                       message={alertMessage}
@@ -400,21 +422,24 @@ export const DoctorsView: React.FC = () => {
                       <option value="Nonaktif">Nonaktif</option>
                     </select>
                   </div>
-                </div>
+                </fieldset>
 
                 <div className="p-4 bg-slate-50 border-t border-slate-100 flex items-center justify-end gap-3 shrink-0">
                   <button
                     type="button"
                     onClick={() => setIsFormOpen(false)}
+                    disabled={isSaving}
                     className="px-4 py-2 rounded-xl border border-slate-200 text-slate-700 font-semibold hover:bg-slate-100 bg-white"
                   >
                     Batal
                   </button>
                   <button
                     type="submit"
-                    className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-semibold shadow-xs"
+                    disabled={isSaving}
+                    aria-busy={isSaving}
+                    className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white font-semibold shadow-xs"
                   >
-                    Simpan Data Dokter
+                    {isSaving ? 'Menyimpan...' : 'Simpan Data Dokter'}
                   </button>
                 </div>
               </form>
@@ -442,14 +467,15 @@ export const DoctorsView: React.FC = () => {
             </div>
 
             <div className="p-6 max-h-[60vh] overflow-y-auto space-y-3">
-              {transactions.filter(t => t.doctorId === selectedDocForRecap.id).length === 0 ? (
+              {recapError && <InlineNotice message={`Gagal memuat rekap dokter: ${recapError}`} />}
+              {!recapData && !recapError ? (
+                <p role="status" className="text-center text-slate-400 py-6 text-xs">Memuat transaksi resep...</p>
+              ) : recapData?.total === 0 ? (
                 <p className="text-center text-slate-400 py-6 text-xs">
                   Belum ada transaksi resep untuk dokter ini.
                 </p>
               ) : (
-                transactions
-                  .filter(t => t.doctorId === selectedDocForRecap.id)
-                  .map(trx => (
+                (recapData?.rows ?? []).map(trx => (
                     <div
                       key={trx.id}
                       className="p-3.5 rounded-xl border border-slate-200 bg-slate-50/50 text-xs space-y-2"
@@ -468,6 +494,14 @@ export const DoctorsView: React.FC = () => {
                   ))
               )}
             </div>
+
+            {recapData && <PaginationControls
+              currentPage={recapPage}
+              totalPages={Math.ceil(recapData.total / RECAP_ITEMS_PER_PAGE)}
+              onPageChange={setRecapPage}
+              totalItems={recapData.total}
+              itemsPerPage={RECAP_ITEMS_PER_PAGE}
+            />}
 
             <div className="p-4 bg-slate-50 border-t border-slate-100 flex items-center justify-end text-xs">
               <button

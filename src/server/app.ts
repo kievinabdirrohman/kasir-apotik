@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID, scryptSync, timingSafeEqual } from 'node:crypto';
 import express from 'express';
 import Database from 'better-sqlite3';
 import { toSQL, toTS } from '../mapper.js';
@@ -30,13 +30,15 @@ const MIGRATE_HTML = `<!DOCTYPE html>
 </head>
 <body>
   <h1>Migrasi Data: localStorage → SQLite</h1>
-  <p>Klik tombol di bawah untuk memindahkan data dari localStorage browser ke database SQLite.</p>
+  <p>Masuk sebagai admin. Impor hanya dapat dilakukan ketika database belum berisi data operasional.</p>
+  <label>Username admin <input id="username" autocomplete="username"></label>
+  <label>Password <input id="password" type="password" autocomplete="current-password"></label>
   <button id="btnMigrate" onclick="runMigration()">Mulai Migrasi</button>
   <div id="log">Siap untuk migrasi...</div>
   <div id="report"></div>
 
   <script>
-    const API = 'http://localhost:3001';
+    const API = location.origin;
 
     function safeParseLS(key, fallback) {
       try {
@@ -56,6 +58,15 @@ const MIGRATE_HTML = `<!DOCTYPE html>
       document.getElementById('report').innerHTML = '';
 
       try {
+        const loginRes = await fetch(API + '/api/auth/login', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ username: document.getElementById('username').value, password: document.getElementById('password').value }),
+        });
+        const loginData = await loginRes.json();
+        if (!loginRes.ok || !loginData.data?.token) throw new Error(loginData.error || 'Login admin gagal');
+        const token = loginData.data.token;
+        const headers = { Authorization: 'Bearer ' + token };
+
         // 1. Read all 8 localStorage keys
         const medicines    = safeParseLS('apotek_medicines', []);
         const users        = safeParseLS('apotek_users', []);
@@ -69,15 +80,10 @@ const MIGRATE_HTML = `<!DOCTYPE html>
         log('Data dibaca dari localStorage: medicines=' + medicines.length + ', transactions=' + transactions.length);
 
         // 2. Check if DB already has data
-        const checkRes = await fetch(API + '/api/medicines');
+        const checkRes = await fetch(API + '/api/medicines', { headers });
         const checkData = await checkRes.json();
         if (checkData.data && checkData.data.length > 0) {
-          const confirmed = confirm('Database sudah memiliki data (' + checkData.data.length + ' obat). Lanjutkan dan timpa semua data?');
-          if (!confirmed) {
-            log('Migration aborted');
-            btn.disabled = false;
-            return;
-          }
+          throw new Error('Database sudah berisi barang. Impor ditolak agar transaksi baru tidak tertimpa.');
         }
 
         // 3. Validate transaction_items — filter orphaned items (Requirement 7.5)
@@ -99,10 +105,13 @@ const MIGRATE_HTML = `<!DOCTYPE html>
 
         // 4. Call POST /api/reset with full validated payload
         log('Mengirim data ke server...');
+        const operationId = sessionStorage.getItem('apotek_migration_operation') || crypto.randomUUID();
+        sessionStorage.setItem('apotek_migration_operation', operationId);
         const resetRes = await fetch(API + '/api/reset', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', ...headers },
           body: JSON.stringify({
+            operationId,
             settings: settings || {},
             users,
             medicines,
@@ -116,8 +125,10 @@ const MIGRATE_HTML = `<!DOCTYPE html>
 
         if (!resetRes.ok) {
           const err = await resetRes.json().catch(() => ({}));
+          if (resetRes.status < 500) sessionStorage.removeItem('apotek_migration_operation');
           throw new Error(err.error || 'HTTP ' + resetRes.status);
         }
+        sessionStorage.removeItem('apotek_migration_operation');
 
         // 5. Set migration flag
         localStorage.setItem('apotek_migrated_to_sqlite', 'true');
@@ -195,11 +206,9 @@ function resolveSchemaSql(): string {
  * receive only the missing pieces here — no DROP, no destructive rewrite — so
  * data is preserved across app upgrades.
  *
- * Versioning: SCHEMA_VERSION tracks the newest schema this build knows about.
- * Applied migrations are recorded in PRAGMA user_version, so each migration
- * runs exactly once per database.
+ * Migration array order defines the schema version; PRAGMA user_version records
+ * the last applied entry so each migration runs exactly once per database.
  */
-const SCHEMA_VERSION = 54;
 const MIGRATIONS: { sql: string }[] = [
   // v1: thermal printer settings for the desktop (Electron) auto-print feature
   { sql: `ALTER TABLE settings ADD COLUMN printer_name TEXT DEFAULT ''` },
@@ -293,6 +302,42 @@ const MIGRATIONS: { sql: string }[] = [
         bhp_amount = COALESCE((SELECT bhp_amount FROM medicines m WHERE m.id = medicine_customer_prices.medicine_id), bhp_amount),
         inherit_parent = 0
     WHERE inherit_parent = 1` },
+  // v55: inventory operation journal, revisions, server sessions and counters.
+  { sql: `ALTER TABLE medicines ADD COLUMN revision INTEGER NOT NULL DEFAULT 1` },
+  { sql: `ALTER TABLE transactions ADD COLUMN operation_id TEXT` },
+  { sql: `ALTER TABLE stock_history ADD COLUMN operation_id TEXT` },
+  { sql: `ALTER TABLE stock_history ADD COLUMN transaction_id TEXT` },
+  { sql: `ALTER TABLE stock_history ADD COLUMN actor_user_id TEXT` },
+  { sql: `ALTER TABLE stock_history ADD COLUMN reversal_of TEXT` },
+  { sql: `CREATE TABLE IF NOT EXISTS inventory_operations (id TEXT PRIMARY KEY, kind TEXT NOT NULL, actor_user_id TEXT NOT NULL, payload_hash TEXT NOT NULL, reference TEXT, committed_at TEXT NOT NULL, result_json TEXT NOT NULL, FOREIGN KEY (actor_user_id) REFERENCES users(id) ON DELETE RESTRICT)` },
+  { sql: `CREATE TABLE IF NOT EXISTS auth_sessions (token_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL, expires_at TEXT NOT NULL, created_at TEXT NOT NULL, FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE)` },
+  { sql: `CREATE TABLE IF NOT EXISTS transaction_counters (day TEXT PRIMARY KEY, last_number INTEGER NOT NULL CHECK (last_number >= 0))` },
+  { sql: `CREATE INDEX IF NOT EXISTS idx_stock_history_updated ON stock_history(updated_at DESC, date DESC, id DESC)` },
+  { sql: `CREATE INDEX IF NOT EXISTS idx_stock_history_medicine ON stock_history(medicine_id, updated_at DESC)` },
+  { sql: `CREATE INDEX IF NOT EXISTS idx_transactions_date ON transactions(date DESC, id DESC)` },
+  { sql: `CREATE INDEX IF NOT EXISTS idx_auth_sessions_expiry ON auth_sessions(expires_at)` },
+  { sql: `CREATE TRIGGER IF NOT EXISTS trg_medicine_units_revision_insert AFTER INSERT ON medicine_units BEGIN UPDATE medicines SET revision=revision+1 WHERE id=NEW.medicine_id; END` },
+  { sql: `CREATE TRIGGER IF NOT EXISTS trg_medicine_units_revision_update AFTER UPDATE ON medicine_units BEGIN UPDATE medicines SET revision=revision+1 WHERE id=NEW.medicine_id; END` },
+  { sql: `CREATE TRIGGER IF NOT EXISTS trg_medicine_units_revision_delete AFTER DELETE ON medicine_units BEGIN UPDATE medicines SET revision=revision+1 WHERE id=OLD.medicine_id; END` },
+  { sql: `CREATE TRIGGER IF NOT EXISTS trg_medicine_customer_prices_revision_insert AFTER INSERT ON medicine_customer_prices BEGIN UPDATE medicines SET revision=revision+1 WHERE id=NEW.medicine_id; END` },
+  { sql: `CREATE TRIGGER IF NOT EXISTS trg_medicine_customer_prices_revision_update AFTER UPDATE ON medicine_customer_prices BEGIN UPDATE medicines SET revision=revision+1 WHERE id=NEW.medicine_id; END` },
+  { sql: `CREATE TRIGGER IF NOT EXISTS trg_medicine_customer_prices_revision_delete AFTER DELETE ON medicine_customer_prices BEGIN UPDATE medicines SET revision=revision+1 WHERE id=OLD.medicine_id; END` },
+  { sql: `CREATE TRIGGER IF NOT EXISTS trg_unit_customer_prices_revision_insert AFTER INSERT ON medicine_unit_customer_prices BEGIN UPDATE medicines SET revision=revision+1 WHERE id=NEW.medicine_id; END` },
+  { sql: `CREATE TRIGGER IF NOT EXISTS trg_unit_customer_prices_revision_update AFTER UPDATE ON medicine_unit_customer_prices BEGIN UPDATE medicines SET revision=revision+1 WHERE id=NEW.medicine_id; END` },
+  { sql: `CREATE TRIGGER IF NOT EXISTS trg_unit_customer_prices_revision_delete AFTER DELETE ON medicine_unit_customer_prices BEGIN UPDATE medicines SET revision=revision+1 WHERE id=OLD.medicine_id; END` },
+  { sql: `CREATE TRIGGER IF NOT EXISTS trg_custom_prices_revision_insert AFTER INSERT ON medicine_custom_prices BEGIN UPDATE medicines SET revision=revision+1 WHERE id=NEW.medicine_id; END` },
+  { sql: `CREATE TRIGGER IF NOT EXISTS trg_custom_prices_revision_update AFTER UPDATE ON medicine_custom_prices BEGIN UPDATE medicines SET revision=revision+1 WHERE id=NEW.medicine_id; END` },
+  { sql: `CREATE TRIGGER IF NOT EXISTS trg_custom_prices_revision_delete AFTER DELETE ON medicine_custom_prices BEGIN UPDATE medicines SET revision=revision+1 WHERE id=OLD.medicine_id; END` },
+  { sql: `CREATE TRIGGER IF NOT EXISTS trg_custom_customer_prices_revision_insert AFTER INSERT ON medicine_custom_price_customers BEGIN UPDATE medicines SET revision=revision+1 WHERE id=(SELECT medicine_id FROM medicine_custom_prices WHERE id=NEW.custom_price_id); END` },
+  { sql: `CREATE TRIGGER IF NOT EXISTS trg_custom_customer_prices_revision_update AFTER UPDATE ON medicine_custom_price_customers BEGIN UPDATE medicines SET revision=revision+1 WHERE id=(SELECT medicine_id FROM medicine_custom_prices WHERE id=NEW.custom_price_id); END` },
+  { sql: `CREATE TRIGGER IF NOT EXISTS trg_custom_customer_prices_revision_delete AFTER DELETE ON medicine_custom_price_customers BEGIN UPDATE medicines SET revision=revision+1 WHERE id=(SELECT medicine_id FROM medicine_custom_prices WHERE id=OLD.custom_price_id); END` },
+  { sql: `CREATE INDEX IF NOT EXISTS idx_transactions_status_wib_date ON transactions(status,date(date,'+7 hours'),date DESC,id DESC)` },
+  { sql: `CREATE INDEX IF NOT EXISTS idx_stock_history_type_updated ON stock_history(type,updated_at DESC,date DESC,id DESC)` },
+  { sql: `CREATE INDEX IF NOT EXISTS idx_stock_history_wib_date ON stock_history(date(date,'+7 hours'),updated_at DESC,id DESC)` },
+  { sql: `CREATE INDEX IF NOT EXISTS idx_cash_flows_wib_date ON cash_flows(date(date,'+7 hours'),date DESC,id DESC)` },
+  { sql: `CREATE INDEX IF NOT EXISTS idx_transactions_customer_date ON transactions(customer_id,date DESC,id DESC)` },
+  { sql: `CREATE INDEX IF NOT EXISTS idx_transactions_doctor_date ON transactions(doctor_id,date DESC,id DESC)` },
+  { sql: `CREATE INDEX IF NOT EXISTS idx_transaction_items_medicine ON transaction_items(medicine_id,transaction_id)` },
 ];
 
 export const LATEST_MIGRATION_VERSION = MIGRATIONS.length;
@@ -602,20 +647,32 @@ export function applyMigrations(db: Database.Database): void {
     (db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[]).map(c => c.name);
   let version = db.pragma('user_version', { simple: true }) as number;
   const initialVersion = version;
-  for (let i = version; i < MIGRATIONS.length; i++) {
-    const stmt = MIGRATIONS[i].sql;
-    const addCol = stmt.match(/ADD COLUMN\s+(\w+)/i)?.[1];
-    // Guard ADD COLUMN by existence check against the *target table* (parsed
-    // from the ALTER statement), so fresh DBs built from the full schema.sql
-    // never hit "duplicate column name" and chained adds are detected correctly.
-    const targetTable = stmt.match(/ALTER TABLE\s+(\w+)/i)?.[1];
-    if (!addCol || !targetTable || !tableColumns(targetTable).includes(addCol)) {
-      db.exec(stmt);
-      console.log(`[migrate] applied migration ${i + 1}: ${stmt}`);
+  const migrate = db.transaction(() => {
+    for (let i = version; i < MIGRATIONS.length; i++) {
+      const stmt = MIGRATIONS[i].sql;
+      const addCol = stmt.match(/ADD COLUMN\s+(\w+)/i)?.[1];
+      const targetTable = stmt.match(/ALTER TABLE\s+(\w+)/i)?.[1];
+      const dependency = targetTable ?? stmt.match(/CREATE\s+(?:UNIQUE\s+)?INDEX\b[\s\S]*?\bON\s+(\w+)/i)?.[1] ?? stmt.match(/CREATE\s+TRIGGER\b[\s\S]*?\bON\s+(\w+)/i)?.[1];
+      if (dependency && !tableExists(db, dependency)) { version = i + 1; continue; }
+      const indexName = stmt.match(/CREATE\s+INDEX\s+IF\s+NOT\s+EXISTS\s+(\w+)/i)?.[1];
+      const requiredIndexColumns: Record<string, string[]> = {
+        idx_transactions_customer_date: ['customer_id', 'date', 'id'],
+        idx_transactions_doctor_date: ['doctor_id', 'date', 'id'],
+        idx_transaction_items_medicine: ['medicine_id', 'transaction_id'],
+      };
+      if (indexName && requiredIndexColumns[indexName]?.some(column => !tableColumns(String(dependency)).includes(column))) {
+        version = i + 1;
+        continue;
+      }
+      if (!addCol || !targetTable || !tableColumns(targetTable).includes(addCol)) {
+        db.exec(stmt);
+        console.log(`[migrate] applied migration ${i + 1}`);
+      }
+      version = i + 1;
     }
-    version = i + 1;
-  }
-  db.pragma(`user_version = ${Math.max(version, SCHEMA_VERSION)}`);
+    db.pragma(`user_version = ${Math.max(version, MIGRATIONS.length)}`);
+  });
+  migrate.immediate();
   migrateLegacyUnits(db);
   migratePrimaryUnitCustomerPrices(db);
   if (initialVersion < 38) migrateLegacyCustomPrices(db);
@@ -684,6 +741,47 @@ type CustomPriceInput = {
 };
 
 type SellingProfile = { price: number; marginPct: number; bhpAmount: number };
+type MedicineDetailCache = {
+  medicines: Map<string, Record<string, unknown>>;
+  units: Map<string, Record<string, unknown>[]>;
+  unitPrices: Map<string, Record<string, unknown>[]>;
+  customPrices: Map<string, Record<string, unknown>[]>;
+  customCustomers: Map<string, Record<string, unknown>[]>;
+  normalPrices: Map<string, Record<string, unknown>[]>;
+};
+
+function groupByMedicine(rows: Record<string, unknown>[], key = 'medicine_id'): Map<string, Record<string, unknown>[]> {
+  const groups = new Map<string, Record<string, unknown>[]>();
+  for (const row of rows) {
+    const id = String(row[key] ?? '');
+    const group = groups.get(id) ?? [];
+    group.push(row);
+    groups.set(id, group);
+  }
+  return groups;
+}
+
+function loadMedicineDetails(db: Database.Database, rows: Record<string, unknown>[], onlyRows = false): MedicineDetailCache {
+  const ids = rows.map(row => String(row.id));
+  const medicineFilter = (column = 'medicine_id') => onlyRows
+    ? `WHERE ${column} IN (${ids.map(() => '?').join(',') || 'NULL'})`
+    : '';
+  return {
+    medicines: new Map(rows.map(row => [String(row.id), row])),
+    units: groupByMedicine(db.prepare(`SELECT * FROM medicine_units ${medicineFilter()} ORDER BY medicine_id,sort_order`).all(...(onlyRows ? ids : [])) as Record<string, unknown>[]),
+    unitPrices: groupByMedicine(db.prepare(`SELECT p.id,p.medicine_id,p.medicine_unit_id,p.customer_id,p.selling_price,p.price_per_base,
+      u.multiplier_to_base AS unit_multiplier,p.margin_pct,p.bhp_amount,p.inherit_parent,c.name AS customer_name,c.member_no AS customer_member_no
+      FROM medicine_unit_customer_prices p JOIN medicine_units u ON u.id=p.medicine_unit_id AND u.medicine_id=p.medicine_id
+      JOIN customers c ON c.id=p.customer_id AND c.status='Aktif' ${medicineFilter('p.medicine_id')} ORDER BY c.name`).all(...(onlyRows ? ids : [])) as Record<string, unknown>[]),
+    customPrices: groupByMedicine(db.prepare(`SELECT p.*,u.unit AS unit_name FROM medicine_custom_prices p JOIN medicine_units u ON u.id=p.unit_id
+      WHERE p.is_active=1 ${onlyRows ? `AND p.medicine_id IN (${ids.map(() => '?').join(',') || 'NULL'})` : ''} ORDER BY p.medicine_id,p.sort_order,p.quantity,p.id`).all(...(onlyRows ? ids : [])) as Record<string, unknown>[]),
+    customCustomers: groupByMedicine(db.prepare(`SELECT c.id AS customer_id,c.name,c.member_no,p.id,p.custom_price_id,p.total_price,p.margin_pct,p.bhp_amount,p.inherit_parent,
+      cp.medicine_id FROM medicine_custom_price_customers p JOIN medicine_custom_prices cp ON cp.id=p.custom_price_id
+      JOIN customers c ON c.id=p.customer_id AND c.status='Aktif' ${medicineFilter('cp.medicine_id')} ORDER BY c.name`).all(...(onlyRows ? ids : [])) as Record<string, unknown>[]),
+    normalPrices: groupByMedicine(db.prepare(`SELECT p.id,p.medicine_id,p.customer_id,p.price,p.margin_pct,p.bhp_amount,u.id AS unit_id,u.unit AS unit_name
+      FROM medicine_customer_prices p JOIN medicine_units u ON u.medicine_id=p.medicine_id AND u.is_primary=1 ${medicineFilter('p.medicine_id')} ORDER BY p.id`).all(...(onlyRows ? ids : [])) as Record<string, unknown>[]),
+  };
+}
 
 const numberValue = (row: Record<string, unknown>, key: string): number => Number(row[key] ?? 0) || 0;
 
@@ -728,13 +826,13 @@ function effectiveCustomerProfile(row: Record<string, unknown>, parent: SellingP
   return Number(row.inherit_parent) === 1 ? parent : local;
 }
 
-function medicineUnits(db: Database.Database, medicineId: string): Record<string, unknown>[] {
-  const rows = db.prepare('SELECT * FROM medicine_units WHERE medicine_id = ? ORDER BY sort_order').all(medicineId) as Record<string, unknown>[];
-  const medicine = db.prepare('SELECT price, margin_pct, bhp_amount FROM medicines WHERE id = ?').get(medicineId) as Record<string, unknown> | undefined;
+function medicineUnits(db: Database.Database, medicineId: string, cache?: MedicineDetailCache): Record<string, unknown>[] {
+  const rows = cache ? cache.units.get(medicineId) ?? [] : db.prepare('SELECT * FROM medicine_units WHERE medicine_id = ? ORDER BY sort_order').all(medicineId) as Record<string, unknown>[];
+  const medicine = cache ? cache.medicines.get(medicineId) : db.prepare('SELECT price, margin_pct, bhp_amount FROM medicines WHERE id = ?').get(medicineId) as Record<string, unknown> | undefined;
   const medicineProfile = medicineSellingProfile(medicine || {});
   const unitProfiles = new Map(rows.map(row => [String(row.id), unitSellingProfile(row)]));
   const primary = rows.find(row => Number(row.is_primary) === 1) || rows[0];
-  const prices = db.prepare(`
+  const prices = cache ? cache.unitPrices.get(medicineId) ?? [] : db.prepare(`
     SELECT p.id, p.medicine_id, p.medicine_unit_id, p.customer_id,
       p.selling_price,
       p.price_per_base, u.multiplier_to_base AS unit_multiplier,
@@ -776,15 +874,15 @@ function medicineUnits(db: Database.Database, medicineId: string): Record<string
   }));
 }
 
-function medicineCustomPrices(db: Database.Database, medicineId: string): Record<string, unknown>[] {
-  const rows = db.prepare(`
+function medicineCustomPrices(db: Database.Database, medicineId: string, cache?: MedicineDetailCache): Record<string, unknown>[] {
+  const rows = cache ? cache.customPrices.get(medicineId) ?? [] : db.prepare(`
     SELECT p.*, u.unit AS unit_name
     FROM medicine_custom_prices p
     JOIN medicine_units u ON u.id = p.unit_id
     WHERE p.medicine_id = ? AND p.is_active = 1
     ORDER BY p.sort_order, p.quantity, p.id
   `).all(medicineId) as Record<string, unknown>[];
-  const customers = db.prepare(`
+  const customers = cache ? cache.customCustomers.get(medicineId) ?? [] : db.prepare(`
     SELECT c.id AS customer_id, c.name, c.member_no, p.id, p.custom_price_id, p.total_price, p.margin_pct, p.bhp_amount, p.inherit_parent
     FROM medicine_custom_price_customers p
     JOIN customers c ON c.id = p.customer_id
@@ -813,8 +911,8 @@ function medicineCustomPrices(db: Database.Database, medicineId: string): Record
   }));
 }
 
-function medicineNormalCustomerPrices(db: Database.Database, medicineId: string): Record<string, unknown>[] {
-  return (db.prepare(`
+function medicineNormalCustomerPrices(db: Database.Database, medicineId: string, cache?: MedicineDetailCache): Record<string, unknown>[] {
+  return (cache ? cache.normalPrices.get(medicineId) ?? [] : db.prepare(`
     SELECT p.id, p.medicine_id, p.customer_id, p.price, p.margin_pct, p.bhp_amount,
       u.id AS unit_id, u.unit AS unit_name
     FROM medicine_customer_prices p
@@ -837,8 +935,9 @@ function medicineNormalCustomerPrices(db: Database.Database, medicineId: string)
   });
 }
 
-function medicineResponse(db: Database.Database, row: Record<string, unknown>): Record<string, unknown> {
-  return { ...toTS(row), units: medicineUnits(db, String(row.id)), normalCustomerPrices: medicineNormalCustomerPrices(db, String(row.id)), customPrices: medicineCustomPrices(db, String(row.id)) };
+function medicineResponse(db: Database.Database, row: Record<string, unknown>, cache?: MedicineDetailCache): Record<string, unknown> {
+  const id = String(row.id);
+  return { ...toTS(row), units: medicineUnits(db, id, cache), normalCustomerPrices: medicineNormalCustomerPrices(db, id, cache), customPrices: medicineCustomPrices(db, id, cache) };
 }
 
 function normaliseUnits(rawUnits: unknown, medicine: Record<string, unknown>): UnitInput[] {
@@ -916,6 +1015,18 @@ function saveMedicineUnits(db: Database.Database, medicineId: string, rawUnits: 
     isPrimary: unit.isPrimary,
   })));
   if (validationError) throw new Error(validationError);
+
+  for (const existing of existingUnits) {
+    const used = (db.prepare(`SELECT
+      (SELECT COUNT(*) FROM transaction_items WHERE medicine_id=? AND (unit_id=? OR (unit_id IS NULL AND lower(unit)=lower(?)))) +
+      (SELECT COUNT(*) FROM stock_history WHERE medicine_id=? AND (input_unit_id=? OR (input_unit_id IS NULL AND lower(input_unit)=lower(?)))) AS count`)
+      .get(medicineId, existing.id, existing.unit, medicineId, existing.id, existing.unit) as { count: number }).count > 0;
+    if (!used) continue;
+    const replacement = units.find(unit => unit.id === existing.id || String(unit.unit ?? '').trim().toLowerCase() === existing.unit.trim().toLowerCase());
+    if (!replacement || String(replacement.unit ?? '').trim() !== existing.unit || Number(replacement.multiplierToBase ?? replacement.multiplier_to_base ?? 1) !== Number((db.prepare('SELECT multiplier_to_base FROM medicine_units WHERE id=?').get(existing.id) as { multiplier_to_base: number }).multiplier_to_base)) {
+      throw Object.assign(new Error(`Konversi satuan ${existing.unit} sudah dipakai dan tidak dapat diubah atau dihapus; tambahkan satuan baru`), { statusCode: 409, code: 'UNIT_CONVERSION_LOCKED' });
+    }
+  }
 
   db.prepare('DELETE FROM medicine_unit_customer_prices WHERE medicine_id = ?').run(medicineId);
   db.prepare('DELETE FROM medicine_units WHERE medicine_id = ?').run(medicineId);
@@ -1253,6 +1364,16 @@ export function createServerApp(options: ServerOptions) {
   // ---------------------------------------------------------------------------
   const db = new Database(dbPath);
   db.pragma('foreign_keys = ON');
+  db.pragma('busy_timeout = 250');
+  db.pragma('synchronous = FULL');
+  const sqliteVersion = String((db.prepare('SELECT sqlite_version() AS version').get() as { version: string }).version);
+  const sqliteParts = sqliteVersion.split('.').map(Number);
+  const walSafe = sqliteParts[0] > 3 || (sqliteParts[0] === 3 && (sqliteParts[1] > 51 || (sqliteParts[1] === 51 && sqliteParts[2] >= 3)));
+  if (dbPath !== ':memory:' && !walSafe) {
+    db.close();
+    throw new Error(`SQLite ${sqliteVersion} belum memuat perbaikan WAL-reset; diperlukan SQLite 3.51.3 atau lebih baru.`);
+  }
+  if (dbPath !== ':memory:') db.pragma('journal_mode = WAL');
 
   // Run schema idempotently — strip DROP TABLE lines so restarts never wipe data
   const schemaSql = resolveSchemaSql();
@@ -1267,6 +1388,29 @@ export function createServerApp(options: ServerOptions) {
   // Upgrade existing databases without touching their data
   applyMigrations(db);
 
+  const hashPassword = (password: string): string => {
+    const salt = randomBytes(16).toString('hex');
+    return `scrypt$${salt}$${scryptSync(password, salt, 64).toString('hex')}`;
+  };
+  const passwordMatches = (password: string, stored: string): boolean => {
+    if (!stored.startsWith('scrypt$')) {
+      const left = Buffer.from(password);
+      const right = Buffer.from(stored);
+      return left.length === right.length && timingSafeEqual(left, right);
+    }
+    const [, salt, expectedHex] = stored.split('$');
+    if (!salt || !expectedHex) return false;
+    const expected = Buffer.from(expectedHex, 'hex');
+    const actual = scryptSync(password, salt, expected.length);
+    return actual.length === expected.length && timingSafeEqual(actual, expected);
+  };
+  const hashLegacyPasswords = db.transaction(() => {
+    const users = db.prepare("SELECT id, password FROM users WHERE password NOT LIKE 'scrypt$%' ").all() as Array<{ id: string; password: string }>;
+    const update = db.prepare('UPDATE users SET password = ? WHERE id = ?');
+    for (const user of users) update.run(hashPassword(user.password), user.id);
+  });
+  hashLegacyPasswords.immediate();
+
   // ---------------------------------------------------------------------------
   // Express app
   // ---------------------------------------------------------------------------
@@ -1276,12 +1420,326 @@ export function createServerApp(options: ServerOptions) {
 app.use((req, res, next) => {
   res.setHeader('Access-Control-Allow-Origin', corsOrigin);
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
   if (req.method === 'OPTIONS') { res.sendStatus(204); return; }
   next();
 });
 
 app.use(express.json());
+
+type AuthenticatedUser = { id: string; name: string; username: string; role: 'admin' | 'kasir'; isSuperAdmin: boolean; status: string };
+type AuthRequest = express.Request & { authUser?: AuthenticatedUser };
+const publicUser = (row: Record<string, unknown>): Record<string, unknown> => {
+  const user = toTS(row);
+  delete user.password;
+  return user;
+};
+const tokenHash = (token: string) => createHash('sha256').update(token).digest('hex');
+let writesReady = true;
+const fail = (res: express.Response, status: number, error: string, code?: string) =>
+  res.status(status).json({ success: false, error, ...(code ? { code } : {}) });
+const getActor = (req: AuthRequest) => req.authUser!;
+const requireAuth = (req: AuthRequest, res: express.Response, next: express.NextFunction) => {
+  const header = req.header('authorization') ?? '';
+  const token = header.startsWith('Bearer ') ? header.slice(7) : '';
+  if (!token) return fail(res, 401, 'Sesi login tidak ditemukan', 'UNAUTHENTICATED');
+  const session = db.prepare(`SELECT u.id, u.name, u.username, u.role, u.is_super_admin, u.status
+    FROM auth_sessions s JOIN users u ON u.id = s.user_id
+    WHERE s.token_hash = ? AND s.expires_at > ?`).get(tokenHash(token), new Date().toISOString()) as Record<string, unknown> | undefined;
+  if (!session || session.status !== 'aktif') return fail(res, 401, 'Sesi login berakhir atau akun tidak aktif', 'UNAUTHENTICATED');
+  req.authUser = {
+    id: String(session.id), name: String(session.name), username: String(session.username),
+    role: session.role === 'admin' ? 'admin' : 'kasir', isSuperAdmin: Number(session.is_super_admin) === 1,
+    status: String(session.status),
+  };
+  next();
+};
+const requireAdmin = (req: AuthRequest, res: express.Response, next: express.NextFunction) => {
+  if (req.authUser?.role !== 'admin') return fail(res, 403, 'Aksi ini hanya dapat dilakukan admin', 'FORBIDDEN');
+  next();
+};
+const stableValue = (value: unknown): unknown => Array.isArray(value)
+  ? value.map(stableValue)
+  : value && typeof value === 'object'
+    ? Object.fromEntries(Object.entries(value as Record<string, unknown>).sort(([a], [b]) => a.localeCompare(b)).map(([key, item]) => [key, stableValue(item)]))
+    : value;
+const payloadHash = (value: unknown) => createHash('sha256').update(JSON.stringify(stableValue(value))).digest('hex');
+const validOperationId = (value: unknown): value is string => typeof value === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value);
+const delay = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+async function withWriteRetry<T>(run: () => T): Promise<T> {
+  if (!writesReady) throw Object.assign(new Error('Database tidak siap menerima penulisan'), { statusCode: 503, code: 'DATABASE_NOT_READY' });
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const result = run();
+      if (db.inTransaction) throw new Error('Transaksi tidak tertutup setelah commit');
+      return result;
+    } catch (error: any) {
+      if (db.inTransaction) {
+        try { db.exec('ROLLBACK'); } catch { writesReady = false; }
+      }
+      if (!writesReady) throw Object.assign(new Error('Rollback gagal; koneksi penulisan dinonaktifkan'), { statusCode: 503, code: 'DATABASE_NOT_READY' });
+      if (typeof error?.code !== 'string' || !error.code.startsWith('SQLITE_BUSY') || attempt === 2) {
+        if (typeof error?.code === 'string' && error.code.startsWith('SQLITE_BUSY')) {
+          throw Object.assign(new Error('Database sedang dipakai. Coba ulangi operasi dengan ID yang sama.'), { statusCode: 503, code: 'DATABASE_BUSY' });
+        }
+        throw error;
+      }
+      await delay((attempt === 0 ? 50 : 100) + Math.floor(Math.random() * 26));
+    }
+  }
+  throw new Error('Unreachable write retry state');
+}
+
+app.get('/api/auth/status', (_req, res) => {
+  const count = (db.prepare('SELECT COUNT(*) AS count FROM users').get() as { count: number }).count;
+  res.json({ success: true, data: { needsBootstrap: count === 0 } });
+});
+
+app.post('/api/auth/bootstrap', async (req, res) => {
+  const { name, username, password, phone } = req.body ?? {};
+  if ((db.prepare('SELECT COUNT(*) AS count FROM users').get() as { count: number }).count !== 0) return fail(res, 409, 'Admin awal sudah dibuat', 'BOOTSTRAP_CLOSED');
+  if (typeof name !== 'string' || !name.trim() || typeof username !== 'string' || !username.trim() || typeof password !== 'string' || password.length < 8) return fail(res, 400, 'Nama, username, dan password minimal 8 karakter wajib diisi');
+  const user = { id: randomUUID(), name: name.trim(), username: username.trim(), password: hashPassword(password), role: 'admin', is_super_admin: 1, status: 'aktif', phone: typeof phone === 'string' ? phone.trim() : null, created_at: new Date().toISOString() };
+  const token = randomBytes(32).toString('base64url');
+  try {
+    const create = db.transaction(() => {
+      if ((db.prepare('SELECT COUNT(*) AS count FROM users').get() as { count: number }).count !== 0) throw Object.assign(new Error('Admin awal sudah dibuat'), { statusCode: 409 });
+      db.prepare(`INSERT INTO users (id,name,username,password,role,is_super_admin,status,phone,created_at)
+        VALUES (@id,@name,@username,@password,@role,@is_super_admin,@status,@phone,@created_at)`).run(user);
+      db.prepare('INSERT INTO auth_sessions (token_hash,user_id,expires_at,created_at) VALUES (?,?,?,?)')
+        .run(tokenHash(token), user.id, new Date(Date.now() + 12 * 60 * 60 * 1000).toISOString(), new Date().toISOString());
+    });
+    await withWriteRetry(() => create.immediate());
+    res.json({ success: true, data: { user: publicUser(user), token } });
+  } catch (error: any) { fail(res, error.statusCode ?? 409, error.message ?? 'Bootstrap gagal'); }
+});
+
+app.post('/api/auth/login', async (req, res) => {
+  const username = typeof req.body?.username === 'string' ? req.body.username.trim() : '';
+  const password = typeof req.body?.password === 'string' ? req.body.password : '';
+  const user = db.prepare('SELECT * FROM users WHERE lower(username)=lower(?)').get(username) as Record<string, unknown> | undefined;
+  if (!user || user.status !== 'aktif' || !passwordMatches(password, String(user.password ?? ''))) return fail(res, 401, 'Username atau password salah', 'LOGIN_FAILED');
+  const token = randomBytes(32).toString('base64url');
+  try {
+    const create = db.transaction(() => {
+      if (!String(user.password).startsWith('scrypt$')) db.prepare('UPDATE users SET password=? WHERE id=?').run(hashPassword(password), user.id);
+      db.prepare('INSERT INTO auth_sessions (token_hash,user_id,expires_at,created_at) VALUES (?,?,?,?)')
+        .run(tokenHash(token), user.id, new Date(Date.now() + 12 * 60 * 60 * 1000).toISOString(), new Date().toISOString());
+    });
+    await withWriteRetry(() => create.immediate());
+    res.json({ success: true, data: { user: publicUser(user), token } });
+  } catch (error: any) { fail(res, 503, error.message ?? 'Login gagal', error.code); }
+});
+
+app.use('/api', (req, res, next) => {
+  if (req.path === '/auth/status' || req.path === '/auth/login' || req.path === '/auth/bootstrap') return next();
+  return requireAuth(req as AuthRequest, res, next);
+});
+
+app.get('/api/auth/me', (req, res) => res.json({ success: true, data: { user: getActor(req as AuthRequest) } }));
+app.post('/api/auth/logout', (req, res) => {
+  const token = (req.header('authorization') ?? '').replace(/^Bearer /, '');
+  db.prepare('DELETE FROM auth_sessions WHERE token_hash = ?').run(tokenHash(token));
+  res.json({ success: true, data: null });
+});
+app.put('/api/auth/profile', async (req, res) => {
+  const actor = getActor(req as AuthRequest);
+  const { name, username, phone, currentPassword, newPassword } = req.body ?? {};
+  if (typeof name !== 'string' || !name.trim() || typeof username !== 'string' || !username.trim()) return fail(res, 400, 'Nama dan username wajib diisi');
+  const row = db.prepare('SELECT password FROM users WHERE id = ?').get(actor.id) as { password: string };
+  if (newPassword && (!passwordMatches(String(currentPassword ?? ''), row.password) || String(newPassword).length < 8)) return fail(res, 400, 'Password saat ini salah atau password baru kurang dari 8 karakter');
+  try {
+    const update = db.transaction(() => db.prepare(`UPDATE users SET name=?, username=?, phone=?, password=? WHERE id=?`)
+      .run(name.trim(), username.trim(), typeof phone === 'string' ? phone.trim() : null, newPassword ? hashPassword(String(newPassword)) : row.password, actor.id));
+    await withWriteRetry(() => update.immediate());
+    const updated = db.prepare('SELECT * FROM users WHERE id = ?').get(actor.id) as Record<string, unknown>;
+    res.json({ success: true, data: publicUser(updated) });
+  } catch (error: any) { fail(res, error.code === 'SQLITE_CONSTRAINT_UNIQUE' ? 409 : 500, error.code === 'SQLITE_CONSTRAINT_UNIQUE' ? 'Username sudah digunakan' : String(error.message)); }
+});
+
+app.use('/api', (req, res, next) => {
+  const method = req.method.toUpperCase();
+  const path = req.path;
+  const adminOnly = method !== 'GET' && (
+    /^\/(users|medicines|medicine_customer_prices|medicine_custom_prices|doctors|settings)(\/|$)/.test(path) ||
+    path === '/reset' || path === '/inventory/adjustments' || /^\/transactions\/[^/]+\/cancel$/.test(path) || path === '/stock_history'
+  );
+  if (adminOnly) return requireAdmin(req as AuthRequest, res, next);
+  if (method === 'POST' && /^\/(customers)$/.test(path)) return next();
+  if (method !== 'GET' && path !== '/auth/logout' && path !== '/auth/profile' && !/^\/transactions$/.test(path) && path !== '/inventory/receipts' && !/^\/cash_flows(\/|$)/.test(path)) {
+    return fail(res, 403, 'Aksi ini tidak diizinkan untuk role pengguna', 'FORBIDDEN');
+  }
+  next();
+});
+
+function httpError(message: string, statusCode = 400, code?: string): Error & { statusCode: number; code?: string } {
+  return Object.assign(new Error(message), { statusCode, code });
+}
+
+async function executeOperation(
+  req: express.Request,
+  res: express.Response,
+  kind: string,
+  work: (context: { operationId: string; actor: AuthenticatedUser; body: Record<string, unknown> }) => Record<string, unknown>,
+): Promise<void> {
+  const operationId = req.body?.operationId;
+  if (!validOperationId(operationId)) { fail(res, 400, 'operationId UUID wajib diisi'); return; }
+  const actor = getActor(req as AuthRequest);
+  const body = { ...(req.body as Record<string, unknown>) };
+  delete body.operationId;
+  const hash = payloadHash(body);
+  const run = db.transaction(() => {
+    const existing = db.prepare('SELECT actor_user_id, payload_hash, result_json FROM inventory_operations WHERE id = ?').get(operationId) as Record<string, unknown> | undefined;
+    if (existing) {
+      if (existing.actor_user_id !== actor.id && actor.role !== 'admin') throw httpError('Operasi tidak dapat diakses pengguna ini', 403, 'FORBIDDEN');
+      if (existing.payload_hash !== hash || existing.actor_user_id !== actor.id) throw httpError('operationId sudah dipakai untuk payload lain', 409, 'IDEMPOTENCY_CONFLICT');
+      return JSON.parse(String(existing.result_json)) as Record<string, unknown>;
+    }
+    const result = work({ operationId, actor, body });
+    const committedAt = new Date().toISOString();
+    const response = { ...result, operationId, committedAt };
+    const reference = body.reference === undefined ? '' : JSON.stringify(body.reference);
+    db.prepare(`INSERT INTO inventory_operations (id,kind,actor_user_id,payload_hash,reference,committed_at,result_json)
+      VALUES (?,?,?,?,?,?,?)`).run(operationId, kind, actor.id, hash, reference, committedAt, JSON.stringify(response));
+    return response;
+  });
+  try {
+    const result = await withWriteRetry(() => run.immediate());
+    res.json({ success: true, data: result });
+  } catch (error: any) {
+    const status = Number(error.statusCode) || (error.code === 'SQLITE_CONSTRAINT_UNIQUE' ? 409 : 500);
+    fail(res, status, String(error.message ?? error), error.code);
+  }
+}
+
+app.get('/api/inventory/operations/:id', (req, res) => {
+  const actor = getActor(req as AuthRequest);
+  const row = db.prepare('SELECT actor_user_id, result_json FROM inventory_operations WHERE id = ?').get(req.params.id) as Record<string, unknown> | undefined;
+  if (!row) return fail(res, 404, 'Operasi belum tercatat', 'OPERATION_NOT_FOUND');
+  if (row.actor_user_id !== actor.id && actor.role !== 'admin') return fail(res, 403, 'Operasi tidak dapat diakses pengguna ini', 'FORBIDDEN');
+  res.json({ success: true, data: { result: JSON.parse(String(row.result_json)) } });
+});
+
+app.get('/api/inventory/receipts/check', (req, res) => {
+  const supplier = String(req.query.supplier ?? '').trim();
+  const invoiceNo = String(req.query.invoiceNo ?? '').trim();
+  if (!supplier || !invoiceNo) return fail(res, 400, 'Supplier dan nomor faktur wajib diisi');
+  const operations = db.prepare(`SELECT id AS operation_id, committed_at
+    FROM inventory_operations
+    WHERE kind='receipt' AND json_valid(reference)
+      AND lower(json_extract(reference, '$.supplier'))=lower(?)
+      AND lower(json_extract(reference, '$.invoiceNo'))=lower(?)
+    ORDER BY committed_at DESC LIMIT 10`).all(supplier, invoiceNo) as Array<Record<string, unknown>>;
+  res.json({ success: true, data: { duplicate: operations.length > 0, operations: operations.map(row => ({ operationId: row.operation_id, committedAt: row.committed_at })) } });
+});
+
+app.post('/api/inventory/receipts', async (req, res) => executeOperation(req, res, 'receipt', ({ operationId, actor, body }) => {
+  const items = Array.isArray(body.items) ? body.items as Array<Record<string, unknown>> : [];
+  if (!items.length) throw httpError('Penerimaan harus memiliki minimal satu barang');
+  const now = new Date().toISOString();
+  const movements: Record<string, unknown>[] = [];
+  const appliedMasterPatches = new Map<string, string>();
+  for (const item of [...items].sort((a, b) => String(a.medicineId).localeCompare(String(b.medicineId)))) {
+    const medicineId = String(item.medicineId ?? '');
+    let medicine = db.prepare('SELECT * FROM medicines WHERE id = ?').get(medicineId) as Record<string, unknown> | undefined;
+    if (!medicine) throw httpError(`Barang ${medicineId} tidak ditemukan`, 404);
+    if (item.masterPatch && typeof item.masterPatch === 'object') {
+      if (actor.role !== 'admin') throw httpError('Perubahan master saat penerimaan hanya boleh dilakukan admin', 403, 'FORBIDDEN');
+      const patch = item.masterPatch as Record<string, unknown>;
+      const patchHash = payloadHash(patch);
+      const previousPatchHash = appliedMasterPatches.get(medicineId);
+      if (previousPatchHash && previousPatchHash !== patchHash) throw httpError('Satu barang memiliki perubahan master yang berbeda dalam penerimaan yang sama', 409, 'MASTER_PATCH_CONFLICT');
+      if (!previousPatchHash) {
+        const expectedRevision = Number(item.expectedRevision);
+        if (!Number.isSafeInteger(expectedRevision) || Number(medicine.revision ?? 1) !== expectedRevision) throw httpError('Data barang berubah sejak form dibuka', 409, 'STALE_REVISION');
+        const { units, customPrices, normalCustomerPrices, customerPrices: _customerPrices, stock: _stock, revision: _revision, ...masterFields } = patch;
+        const row = toSQL(masterFields) as Record<string, unknown>;
+        delete row.id; delete row.updated_at; delete row.revision;
+        const columns = Object.keys(row);
+        if (columns.length) {
+          const update = db.prepare(`UPDATE medicines SET ${columns.map(column => `${column}=@${column}`).join(',')},revision=revision+1,updated_at=@updated_at WHERE id=@id AND revision=@expected_revision`);
+          if (update.run({ ...row, id: medicineId, expected_revision: expectedRevision, updated_at: now }).changes !== 1) throw httpError('Data barang berubah sejak form dibuka', 409, 'STALE_REVISION');
+        }
+        if (Array.isArray(units)) saveMedicineUnits(db, medicineId, units, { ...toTS(medicine), ...patch });
+        if (Array.isArray(normalCustomerPrices)) saveNormalCustomerPrices(db, medicineId, normalCustomerPrices);
+        if (Array.isArray(customPrices)) saveCustomPrices(db, medicineId, customPrices);
+        appliedMasterPatches.set(medicineId, patchHash);
+        medicine = db.prepare('SELECT * FROM medicines WHERE id = ?').get(medicineId) as Record<string, unknown>;
+      }
+    }
+    let amount = Number(item.amount);
+    let unitId = item.inputUnitId ? String(item.inputUnitId) : undefined;
+    let unitName: string | undefined;
+    let inputQty: number | undefined;
+    let multiplier = 1;
+    if (unitId) {
+      const unit = db.prepare('SELECT id, unit, multiplier_to_base FROM medicine_units WHERE id = ? AND medicine_id = ?').get(unitId, medicineId) as Record<string, unknown> | undefined;
+      if (!unit) throw httpError('Satuan penerimaan tidak valid');
+      multiplier = Number(unit.multiplier_to_base);
+      inputQty = Number(item.inputQty);
+      if (!Number.isSafeInteger(inputQty) || inputQty <= 0 || !Number.isSafeInteger(multiplier) || multiplier <= 0) throw httpError('Jumlah atau konversi satuan tidak valid');
+      amount = inputQty * multiplier;
+      unitName = String(unit.unit);
+    }
+    if (!Number.isSafeInteger(amount) || amount <= 0 || !Number.isSafeInteger(Number(medicine.stock) + amount)) throw httpError('Jumlah stok masuk harus bilangan bulat positif yang aman');
+    const previousRows = db.prepare('SELECT stock FROM medicines WHERE id = ?').get(medicineId) as { stock: number };
+    const nextStock = previousRows.stock + amount;
+    db.prepare('UPDATE medicines SET stock = stock + ?, revision = revision + 1, updated_at = ? WHERE id = ?').run(amount, now, medicineId);
+    const historyId = randomUUID();
+    const note = String(item.note ?? 'Penerimaan pembelian');
+    db.prepare(`INSERT INTO stock_history
+      (id,medicine_id,medicine_code,medicine_name,type,amount,prev_stock,new_stock,date,note,user_name,item_type,tax_type,purchase_price,selling_price,ppn_amount,margin_pct,bhp_amount,no_batch,input_unit_id,input_unit,input_qty,input_multiplier,operation_id,actor_user_id)
+      VALUES (@id,@medicine_id,@medicine_code,@medicine_name,'masuk',@amount,@prev_stock,@new_stock,@date,@note,@user_name,@item_type,@tax_type,@purchase_price,@selling_price,@ppn_amount,@margin_pct,@bhp_amount,@no_batch,@input_unit_id,@input_unit,@input_qty,@input_multiplier,@operation_id,@actor_user_id)`)
+      .run({
+        id: historyId, medicine_id: medicineId, medicine_code: medicine.code, medicine_name: medicine.name,
+        amount, prev_stock: previousRows.stock, new_stock: nextStock, date: now, note, user_name: actor.name,
+        item_type: medicine.item_type ?? 'obat', tax_type: item.taxType === 'NON_PPN' ? 'NON_PPN' : 'PPN',
+        purchase_price: item.purchasePrice ?? medicine.purchase_price ?? 0, selling_price: item.sellingPrice ?? medicine.price ?? 0,
+        ppn_amount: item.ppnAmount ?? 0, margin_pct: item.marginPct ?? medicine.margin_pct ?? 0,
+        bhp_amount: item.bhpAmount ?? medicine.bhp_amount ?? 0, no_batch: item.noBatch ?? medicine.no_batch ?? null,
+        input_unit_id: unitId ?? null, input_unit: unitName ?? null, input_qty: inputQty ?? amount,
+        input_multiplier: unitId ? multiplier : 1, operation_id: operationId, actor_user_id: actor.id,
+      });
+    const history = db.prepare('SELECT * FROM stock_history WHERE id=?').get(historyId) as Record<string, unknown>;
+    const historyResponse = toTS(history); historyResponse.user = historyResponse.userName; delete historyResponse.userName;
+    movements.push({ medicineId, amount, prevStock: previousRows.stock, newStock: nextStock, revision: Number(medicine.revision ?? 1) + 1, stockHistoryId: historyId, stockHistory: historyResponse });
+  }
+  return { movements, reference: body.reference ?? null };
+}));
+
+app.post('/api/inventory/adjustments', async (req, res) => executeOperation(req, res, 'adjustment', ({ operationId, actor, body }) => {
+  const items = Array.isArray(body.items) ? body.items as Array<Record<string, unknown>> : [];
+  if (!items.length) throw httpError('Penyesuaian harus memiliki minimal satu barang');
+  const now = new Date().toISOString();
+  const movements: Record<string, unknown>[] = [];
+  for (const item of [...items].sort((a, b) => String(a.medicineId).localeCompare(String(b.medicineId)))) {
+    const medicineId = String(item.medicineId ?? '');
+    const newStock = Number(item.newStock);
+    const expectedRevision = Number(item.expectedRevision);
+    if (!Number.isSafeInteger(newStock) || newStock < 0 || !Number.isSafeInteger(expectedRevision)) throw httpError('Jumlah stok atau revisi tidak valid');
+    const medicine = db.prepare('SELECT * FROM medicines WHERE id = ?').get(medicineId) as Record<string, unknown> | undefined;
+    if (!medicine) throw httpError(`Barang ${medicineId} tidak ditemukan`, 404);
+    if (Number(medicine.revision) !== expectedRevision) throw httpError(`Stok ${medicine.name} berubah sejak opname dimulai`, 409, 'STALE_REVISION');
+    const previousStock = Number(medicine.stock);
+    const diff = newStock - previousStock;
+    if (diff !== 0) {
+      const changed = db.prepare('UPDATE medicines SET stock = ?, revision = revision + 1, updated_at = ? WHERE id = ? AND revision = ?').run(newStock, now, medicineId, expectedRevision);
+      if (changed.changes !== 1) throw httpError(`Revisi ${medicine.name} sudah berubah`, 409, 'STALE_REVISION');
+      const historyId = randomUUID();
+      db.prepare(`INSERT INTO stock_history
+        (id,medicine_id,medicine_code,medicine_name,type,amount,prev_stock,new_stock,date,note,user_name,item_type,no_batch,operation_id,actor_user_id)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
+          historyId, medicineId, medicine.code, medicine.name, 'penyesuaian', diff, previousStock, newStock,
+          now, String(item.note ?? 'Penyesuaian stok'), actor.name, medicine.item_type ?? 'obat', item.noBatch ?? medicine.no_batch ?? null,
+          operationId, actor.id,
+        );
+      const history = db.prepare('SELECT * FROM stock_history WHERE id=?').get(historyId) as Record<string, unknown>;
+      const historyResponse = toTS(history); historyResponse.user = historyResponse.userName; delete historyResponse.userName;
+      movements.push({ medicineId, amount: diff, prevStock: previousStock, newStock, revision: expectedRevision + 1, stockHistoryId: historyId, stockHistory: historyResponse });
+    }
+  }
+  return { movements };
+}));
 
 // ---------------------------------------------------------------------------
 // Customers
@@ -1697,9 +2155,68 @@ app.delete('/api/doctors/:id', (req, res) => {
 // Cash flows
 // ---------------------------------------------------------------------------
 app.get('/api/cash_flows', (req, res) => {
+  return fail(res, 410, 'Gunakan /api/cash_flows/page agar hasil tetap berpaginasi', 'PAGINATION_REQUIRED');
+});
+
+app.get('/api/cash_flows/page', (req, res) => {
   try {
-    const rows = (db.prepare('SELECT * FROM cash_flows ORDER BY date DESC').all() as Record<string, unknown>[]).map(r => toTS(r));
-    res.json({ success: true, data: rows });
+    const clauses: string[] = [];
+    const params: unknown[] = [];
+    const add = (sql: string, value: unknown) => { clauses.push(sql); params.push(value); };
+    const from = String(req.query.from ?? '');
+    const to = String(req.query.to ?? '');
+    const search = String(req.query.search ?? '').trim().slice(0, 120).toLocaleLowerCase();
+    const type = String(req.query.type ?? 'all');
+    const capital = req.query.capital === '1';
+    const validDate = (value: string) => /^\d{4}-\d{2}-\d{2}$/.test(value) && !Number.isNaN(Date.parse(`${value}T00:00:00Z`)) && new Date(`${value}T00:00:00Z`).toISOString().slice(0, 10) === value;
+    if ((from && !validDate(from)) || (to && !validDate(to)) || (from && to && from > to)) return fail(res, 400, 'Filter tanggal arus kas tidak valid');
+    if (from && /^\d{4}-\d{2}-\d{2}$/.test(from)) add("date(cf.date,'+7 hours') >= ?", from);
+    if (to && /^\d{4}-\d{2}-\d{2}$/.test(to)) add("date(cf.date,'+7 hours') <= ?", to);
+    if (type === 'Pemasukan' || type === 'Pengeluaran') add('cf.type=?', type);
+    if (capital) clauses.push("cf.type='Pemasukan' AND (cf.category='Suntikan Modal' OR lower(COALESCE(cf.note,'')) LIKE '%modal%' OR lower(COALESCE(cf.note,'')) LIKE '%suntikan%')");
+    if (search) { clauses.push("(lower(COALESCE(cf.note,'')) LIKE ? OR lower(COALESCE(cf.category,'')) LIKE ?)"); params.push(`%${search}%`, `%${search}%`); }
+    const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
+    const page = Math.max(1, Math.floor(Number(req.query.page) || 1));
+    const pageSize = Math.min(100, Math.max(1, Math.floor(Number(req.query.pageSize) || 20)));
+    const total = (db.prepare(`SELECT COUNT(*) AS total FROM cash_flows cf ${where}`).get(...params) as { total: number }).total;
+    const summary = db.prepare(`SELECT COALESCE(SUM(CASE WHEN cf.type='Pemasukan' THEN cf.amount ELSE 0 END),0) AS income,
+        COALESCE(SUM(CASE WHEN cf.type='Pengeluaran' THEN cf.amount ELSE 0 END),0) AS expenses
+      FROM cash_flows cf ${where}`).get(...params) as { income: number; expenses: number };
+    const rows = (db.prepare(`SELECT cf.* FROM cash_flows cf ${where} ORDER BY cf.date DESC,cf.id DESC LIMIT ? OFFSET ?`)
+      .all(...params, pageSize, (page - 1) * pageSize) as Record<string, unknown>[]).map(row => toTS(row));
+    res.json({ success: true, data: { rows, total, page, pageSize, summary: { ...summary, net: summary.income - summary.expenses } } });
+  } catch (err: any) {
+    console.error(err);
+    res.status(500).json({ success: false, error: String(err.message) });
+  }
+});
+
+app.get('/api/finances/summary', (_req, res) => {
+  try {
+    const readSummary = db.transaction(() => {
+      const multiplier = "MAX(1,COALESCE(NULLIF(ti.unit_multiplier,0),CASE WHEN lower(COALESCE(ti.unit,m.unit,''))='lusin' THEN 12 ELSE COALESCE(NULLIF(m.unit_multiplier,0),1) END))";
+      const masterMultiplier = "CASE WHEN lower(COALESCE(m.unit,''))='lusin' THEN 12 ELSE MAX(1,COALESCE(m.unit_multiplier,1)) END";
+      const purchase = 'COALESCE(ti.purchase_price,m.purchase_price,ti.price*0.75)';
+      const purchasePerBase = `CASE WHEN ti.unit_id IS NOT NULL OR ti.pricing_mode='custom' THEN ${purchase} ELSE ${purchase}/(${masterMultiplier}) END`;
+      const packageCost = `ROUND(${multiplier}*${purchasePerBase}+COALESCE(ti.bhp_amount,0))`;
+      const cost = `CASE WHEN ti.profit_amount IS NOT NULL AND (ti.profit_amount<>0 OR ti.pricing_mode<>'legacy') THEN ROUND(ti.subtotal-ti.profit_amount)
+        ELSE ROUND(COALESCE(ti.qty,0)*CASE WHEN ti.pricing_mode='custom' THEN MAX(1,COALESCE(ti.custom_quantity,1)) ELSE 1 END*${packageCost}) END`;
+      const sales = db.prepare(`WITH item_costs AS (
+          SELECT t.status,COALESCE(NULLIF(ti.item_type,''),NULLIF(m.item_type,''),'obat') AS item_type,ti.subtotal,${cost} AS cost
+          FROM transactions t JOIN transaction_items ti ON ti.transaction_id=t.id LEFT JOIN medicines m ON m.id=ti.medicine_id
+        )
+        SELECT COALESCE(SUM(CASE WHEN status='Selesai' AND item_type<>'non_obat' THEN subtotal ELSE 0 END),0) AS sales_obat,
+          COALESCE(SUM(CASE WHEN status='Selesai' AND item_type='non_obat' THEN subtotal ELSE 0 END),0) AS sales_non_obat,
+          COALESCE(SUM(CASE WHEN status='Selesai' AND item_type<>'non_obat' THEN cost ELSE 0 END),0) AS hpp_obat,
+          COALESCE(SUM(CASE WHEN status='Selesai' AND item_type='non_obat' THEN cost ELSE 0 END),0) AS hpp_non_obat
+        FROM item_costs`).get() as Record<string, number>;
+      const cash = db.prepare(`SELECT COALESCE(SUM(CASE WHEN type='Pengeluaran' THEN amount ELSE 0 END),0) AS expenses,
+          COALESCE(SUM(CASE WHEN type='Pemasukan' THEN amount ELSE 0 END),0) AS income,
+          COALESCE(SUM(CASE WHEN type='Pemasukan' AND (category='Suntikan Modal' OR lower(COALESCE(note,'')) LIKE '%modal%' OR lower(COALESCE(note,'')) LIKE '%suntikan%') THEN amount ELSE 0 END),0) AS additional_capital
+        FROM cash_flows`).get() as Record<string, number>;
+      return { lifetime: { ...sales, ...cash }, asOf: new Date().toISOString() };
+    });
+    res.json({ success: true, data: readSummary.deferred() });
   } catch (err: any) {
     console.error(err);
     res.status(500).json({ success: false, error: String(err.message) });
@@ -1708,7 +2225,14 @@ app.get('/api/cash_flows', (req, res) => {
 
 app.post('/api/cash_flows', (req, res) => {
   try {
-    const body = { ...req.body, id: req.body.id ?? randomUUID() };
+    const actor = getActor(req as AuthRequest);
+    const type = req.body?.type;
+    const amount = Number(req.body?.amount);
+    const note = String(req.body?.note ?? '').trim();
+    if ((type !== 'Pemasukan' && type !== 'Pengeluaran') || !Number.isSafeInteger(amount) || amount <= 0 || !note) {
+      return fail(res, 400, 'Tipe, jumlah rupiah bulat, dan keterangan wajib diisi');
+    }
+    const body = { ...req.body, id: randomUUID(), type, amount, note, date: new Date().toISOString(), recordedBy: actor.name };
     const row = toSQL(body) as Record<string, unknown>;
     const cols = Object.keys(row);
     db.prepare(`INSERT INTO cash_flows (${cols.join(', ')}) VALUES (${cols.map(c => '@' + c).join(', ')})`).run(row);
@@ -1747,37 +2271,59 @@ app.delete('/api/cash_flows/:id', (req, res) => {
 // ---------------------------------------------------------------------------
 // Stock history (read-only)
 // ---------------------------------------------------------------------------
-app.get('/api/stock_history', (req, res) => {
+app.get('/api/stock_history/page', (req, res) => {
   try {
-    const rows = (db.prepare('SELECT * FROM stock_history ORDER BY updated_at DESC, date DESC, id DESC').all() as Record<string, unknown>[]).map(row => {
-      const obj = toTS(row);
-      // user_name → userName via toTS; rename to user as per StockHistory type
-      obj.user = obj.userName;
-      delete obj.userName;
-      return obj;
-    });
-    res.json({ success: true, data: rows });
+    const baseClauses: string[] = [];
+    const baseParams: unknown[] = [];
+    const clauses: string[] = [];
+    const params: unknown[] = [];
+    const addBase = (condition: string, value: unknown) => { baseClauses.push(condition); baseParams.push(value); };
+    const type = String(req.query.type ?? '');
+    const itemType = String(req.query.itemType ?? 'all');
+    const tax = String(req.query.tax ?? 'all');
+    const search = String(req.query.search ?? '').trim().slice(0, 120).toLocaleLowerCase();
+    const medicineId = String(req.query.medicineId ?? '');
+    if (type === 'masuk' || type === 'keluar' || type === 'penyesuaian') addBase('sh.type=?', type);
+    if (itemType === 'obat' || itemType === 'non_obat') addBase("COALESCE(sh.item_type,m.item_type,'obat')=?", itemType);
+    const taxTypeSql = "COALESCE(NULLIF(sh.tax_type,''),CASE WHEN sh.note LIKE '%NON_PPN%' THEN 'NON_PPN' WHEN COALESCE(m.is_ppn_included,1)=1 AND COALESCE(m.ppn_rate,11)>0 THEN 'PPN' ELSE 'NON_PPN' END)";
+    const hppSql = "COALESCE(NULLIF(sh.purchase_price,0),m.purchase_price,CASE WHEN COALESCE(m.price,0)>0 THEN ROUND(m.price*0.75) ELSE 0 END)";
+    clauses.push(...baseClauses); params.push(...baseParams);
+    if (tax === 'PPN' || tax === 'NON_PPN') { clauses.push(`${taxTypeSql}=?`); params.push(tax); }
+    if (medicineId) { clauses.push('sh.medicine_id=?'); params.push(medicineId); }
+    if (search) {
+      clauses.push("(lower(sh.medicine_name) LIKE ? OR lower(sh.medicine_code) LIKE ? OR lower(COALESCE(sh.note,'')) LIKE ? OR lower(sh.user_name) LIKE ?)");
+      params.push(...Array(4).fill(`%${search}%`));
+    }
+    const baseWhere = baseClauses.length ? `WHERE ${baseClauses.join(' AND ')}` : '';
+    const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
+    const page = Math.max(1, Math.floor(Number(req.query.page) || 1));
+    const pageSize = Math.min(100, Math.max(1, Math.floor(Number(req.query.pageSize) || 20)));
+    const total = (db.prepare(`SELECT COUNT(*) AS total FROM stock_history sh LEFT JOIN medicines m ON m.id=sh.medicine_id ${where}`).get(...params) as { total: number }).total;
+    const summary = db.prepare(`SELECT COUNT(*) AS total,
+        COALESCE(SUM(CASE WHEN ${taxTypeSql}='PPN' THEN 1 ELSE 0 END),0) AS ppn_count,
+        COALESCE(SUM(CASE WHEN ${taxTypeSql}='NON_PPN' THEN 1 ELSE 0 END),0) AS non_ppn_count,
+        COALESCE(SUM(CASE WHEN ${taxTypeSql}='PPN' THEN sh.amount ELSE 0 END),0) AS ppn_qty,
+        COALESCE(SUM(CASE WHEN ${taxTypeSql}='NON_PPN' THEN sh.amount ELSE 0 END),0) AS non_ppn_qty,
+        COALESCE(SUM(CASE WHEN ${taxTypeSql}='PPN' THEN ${hppSql}*sh.amount ELSE 0 END),0) AS ppn_hpp,
+        COALESCE(SUM(CASE WHEN ${taxTypeSql}='NON_PPN' THEN ${hppSql}*sh.amount ELSE 0 END),0) AS non_ppn_hpp,
+        COALESCE(SUM(CASE WHEN ${taxTypeSql}='PPN' THEN CASE WHEN sh.ppn_amount>0 THEN sh.ppn_amount ELSE ROUND((${hppSql}-${hppSql}/1.11)*sh.amount) END ELSE 0 END),0) AS ppn_input
+      FROM stock_history sh LEFT JOIN medicines m ON m.id=sh.medicine_id ${baseWhere}`).get(...baseParams) as Record<string, number | null>;
+    const rows = db.prepare(`SELECT sh.* FROM stock_history sh LEFT JOIN medicines m ON m.id=sh.medicine_id ${where}
+      ORDER BY sh.updated_at DESC,sh.date DESC,sh.id DESC LIMIT ? OFFSET ?`)
+      .all(...params, pageSize, (page - 1) * pageSize) as Record<string, unknown>[];
+    res.json({ success: true, data: { rows: rows.map(row => { const value = toTS(row); value.user = value.userName; delete value.userName; return value; }), total, page, pageSize, summary } });
   } catch (err: any) {
     console.error(err);
     res.status(500).json({ success: false, error: String(err.message) });
   }
 });
 
+app.get('/api/stock_history', (req, res) => {
+  return fail(res, 410, 'Gunakan /api/stock_history/page agar hasil tetap berpaginasi', 'PAGINATION_REQUIRED');
+});
+
 app.post('/api/stock_history', (req, res) => {
-  try {
-    const body = { ...req.body, id: req.body.id ?? randomUUID() };
-    const row = toSQL(body) as Record<string, unknown>;
-    const cols = Object.keys(row);
-    db.prepare(`INSERT INTO stock_history (${cols.join(', ')}) VALUES (${cols.map(c => '@' + c).join(', ')})`).run(row);
-    const inserted = db.prepare('SELECT * FROM stock_history WHERE id = ?').get(row.id as string) as Record<string, unknown>;
-    const obj = toTS(inserted);
-    obj.user = obj.userName;
-    delete obj.userName;
-    res.json({ success: true, data: obj });
-  } catch (err: any) {
-    console.error(err);
-    res.status(500).json({ success: false, error: String(err.message) });
-  }
+  return fail(res, 410, 'Riwayat stok hanya dapat dibuat oleh operasi inventory atomik', 'JOURNAL_IS_SERVER_MANAGED');
 });
 
 // ---------------------------------------------------------------------------
@@ -1819,7 +2365,7 @@ app.put('/api/settings', (req, res) => {
 app.get('/api/users', (req, res) => {
   try {
     const rows = db.prepare('SELECT * FROM users').all() as Record<string, unknown>[];
-    res.json({ success: true, data: rows.map(r => toTS(r)) });
+    res.json({ success: true, data: rows.map(publicUser) });
   } catch (err: any) {
     console.error(err);
     res.status(500).json({ success: false, error: String(err.message) });
@@ -1834,11 +2380,11 @@ app.post('/api/users', (req, res) => {
     if (!b.password?.trim()) return res.status(400).json({ success: false, error: 'Password tidak boleh kosong' });
     if (!['admin', 'kasir'].includes(b.role)) return res.status(400).json({ success: false, error: 'Role harus admin atau kasir' });
 
-    const data = toSQL(b) as Record<string, unknown>;
+    const data = toSQL({ ...b, password: hashPassword(String(b.password)), role: b.role, isSuperAdmin: false }) as Record<string, unknown>;
     const cols = Object.keys(data);
     db.prepare(`INSERT INTO users (${cols.join(', ')}) VALUES (${cols.map(c => '@' + c).join(', ')})`).run(data);
     const row = db.prepare('SELECT * FROM users WHERE id = @id').get({ id: data['id'] }) as Record<string, unknown>;
-    res.json({ success: true, data: toTS(row) });
+    res.json({ success: true, data: publicUser(row) });
   } catch (err: any) {
     if (err.code === 'SQLITE_CONSTRAINT_UNIQUE') return res.status(400).json({ success: false, error: 'Username sudah digunakan' });
     console.error(err);
@@ -1854,13 +2400,16 @@ app.put('/api/users/:id', (req, res) => {
     if (b.password !== undefined && !b.password?.trim()) return res.status(400).json({ success: false, error: 'Password tidak boleh kosong' });
     if (b.role !== undefined && !['admin', 'kasir'].includes(b.role)) return res.status(400).json({ success: false, error: 'Role harus admin atau kasir' });
 
-    const data = toSQL(b) as Record<string, unknown>;
+    const safeBody = { ...b };
+    delete safeBody.isSuperAdmin;
+    if (safeBody.password !== undefined) safeBody.password = hashPassword(String(safeBody.password));
+    const data = toSQL(safeBody) as Record<string, unknown>;
     delete data['id']; // don't overwrite PK
     const setCols = Object.keys(data).map(c => `${c} = @${c}`).join(', ');
     db.prepare(`UPDATE users SET ${setCols} WHERE id = @_id`).run({ ...data, _id: req.params.id });
     const row = db.prepare('SELECT * FROM users WHERE id = @id').get({ id: req.params.id }) as Record<string, unknown> | undefined;
     if (!row) return res.status(404).json({ success: false, error: 'User tidak ditemukan' });
-    res.json({ success: true, data: toTS(row) });
+    res.json({ success: true, data: publicUser(row) });
   } catch (err: any) {
     if (err.code === 'SQLITE_CONSTRAINT_UNIQUE') return res.status(400).json({ success: false, error: 'Username sudah digunakan' });
     console.error(err);
@@ -1868,23 +2417,28 @@ app.put('/api/users/:id', (req, res) => {
   }
 });
 
-app.delete('/api/users/:id', (req, res) => {
+app.delete('/api/users/:id', async (req, res) => {
   try {
-    const user = db.prepare('SELECT * FROM users WHERE id = @id').get({ id: req.params.id }) as Record<string, unknown> | undefined;
-    if (!user) return res.status(404).json({ success: false, error: 'User tidak ditemukan' });
-    if (user['is_super_admin'] === 1) return res.status(400).json({ success: false, error: 'Super admin tidak dapat dihapus' });
-
-    // Guard: cannot delete the last admin
-    const adminCount = (db.prepare("SELECT COUNT(*) as cnt FROM users WHERE role = 'admin'").get() as { cnt: number }).cnt;
-    if (user['role'] === 'admin' && adminCount <= 1) {
-      return res.status(400).json({ success: false, error: 'Tidak dapat menghapus admin terakhir' });
-    }
-
-    db.prepare('DELETE FROM users WHERE id = @id').run({ id: req.params.id });
+    const removeOrDeactivate = db.transaction(() => {
+      const user = db.prepare('SELECT * FROM users WHERE id = ?').get(req.params.id) as Record<string, unknown> | undefined;
+      if (!user) throw httpError('User tidak ditemukan', 404);
+      if (user['is_super_admin'] === 1) throw httpError('Super admin tidak dapat dihapus', 400);
+      const adminCount = (db.prepare("SELECT COUNT(*) AS count FROM users WHERE role='admin'").get() as { count: number }).count;
+      if (user['role'] === 'admin' && adminCount <= 1) throw httpError('Tidak dapat menghapus admin terakhir', 400);
+      const hasInventoryAudit = (db.prepare('SELECT COUNT(*) AS count FROM inventory_operations WHERE actor_user_id = ?').get(req.params.id) as { count: number }).count > 0;
+      if (hasInventoryAudit) {
+        db.prepare("UPDATE users SET status='nonaktif' WHERE id=?").run(req.params.id);
+        db.prepare('DELETE FROM auth_sessions WHERE user_id=?').run(req.params.id);
+      } else {
+        db.prepare('DELETE FROM users WHERE id = ?').run(req.params.id);
+      }
+    });
+    await withWriteRetry(() => removeOrDeactivate.immediate());
     res.json({ success: true });
   } catch (err: any) {
     console.error(err);
-    res.status(500).json({ success: false, error: String(err.message) });
+    const status = err.statusCode ?? (String(err.code ?? '').startsWith('SQLITE_BUSY') || err.code === 'DATABASE_BUSY' ? 503 : 500);
+    fail(res, status, String(err.message), err.code);
   }
 });
 
@@ -1892,96 +2446,144 @@ app.delete('/api/users/:id', (req, res) => {
 // Routes: Medicines
 // ---------------------------------------------------------------------------
 
+app.get('/api/medicines/catalog', (req, res) => {
+  try {
+    const rows = db.prepare('SELECT * FROM medicines ORDER BY updated_at DESC, id DESC').all() as Record<string, unknown>[];
+    res.json({ success: true, data: rows.map(row => toTS(row)) });
+  } catch (err: any) {
+    console.error(err);
+    res.status(500).json({ success: false, error: String(err.message) });
+  }
+});
+
 app.get('/api/medicines', (req, res) => {
   try {
     const rows = db.prepare('SELECT * FROM medicines ORDER BY updated_at DESC, id DESC').all() as Record<string, unknown>[];
-    res.json({ success: true, data: rows.map(r => medicineResponse(db, r)) });
+    const details = loadMedicineDetails(db, rows);
+    res.json({ success: true, data: rows.map(r => medicineResponse(db, r, details)) });
   } catch (err: any) {
     console.error(err);
     res.status(500).json({ success: false, error: String(err.message) });
   }
 });
 
-app.post('/api/medicines', (req, res) => {
+app.post('/api/medicines/details', (req, res) => {
   try {
-    const b = { ...req.body, id: req.body.id ?? randomUUID() };
-    if (!b.name?.trim()) return res.status(400).json({ success: false, error: 'Name tidak boleh kosong' });
-    if (!b.code?.trim()) return res.status(400).json({ success: false, error: 'Code tidak boleh kosong' });
-    if (!b.category?.trim()) return res.status(400).json({ success: false, error: 'Category tidak boleh kosong' });
-    if (!b.unit?.trim()) return res.status(400).json({ success: false, error: 'Unit tidak boleh kosong' });
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(b.expiredDate ?? '')) return res.status(400).json({ success: false, error: 'expired_date harus format YYYY-MM-DD' });
-    if (typeof b.price !== 'number' || b.price < 0) return res.status(400).json({ success: false, error: 'Price harus >= 0' });
-    if (b.marginPct !== undefined && (!Number.isFinite(Number(b.marginPct)) || Number(b.marginPct) < 0)) return res.status(400).json({ success: false, error: 'Margin harga normal harus >= 0' });
+    const ids = Array.isArray(req.body?.ids) ? [...new Set(req.body.ids.filter((id: unknown) => typeof id === 'string' && id.trim()).map((id: string) => id.trim()))] : [];
+    if (!ids.length || ids.length > 100) return fail(res, 400, 'Pilih 1 sampai 100 ID barang per batch');
+    const rows = db.prepare(`SELECT * FROM medicines WHERE id IN (${ids.map(() => '?').join(',')}) ORDER BY updated_at DESC,id DESC`).all(...ids) as Record<string, unknown>[];
+    const details = loadMedicineDetails(db, rows, true);
+    res.json({ success: true, data: rows.map(row => medicineResponse(db, row, details)) });
+  } catch (err: any) {
+    console.error(err);
+    res.status(500).json({ success: false, error: String(err.message) });
+  }
+});
 
-    const { units: rawUnits, customPrices: rawCustomPrices, normalCustomerPrices: rawNormalCustomerPrices, customerPrices: _customerPrices, ...medicineBody } = b;
-    const data = toSQL(medicineBody) as Record<string, unknown>;
-    const run = db.transaction(() => {
-      const cols = Object.keys(data);
-      db.prepare(`INSERT INTO medicines (${cols.join(', ')}) VALUES (${cols.map(c => '@' + c).join(', ')})`).run(data);
-      saveMedicineUnits(db, String(data.id), rawUnits, b);
-      saveNormalCustomerPrices(db, String(data.id), rawNormalCustomerPrices);
-      saveCustomPrices(db, String(data.id), rawCustomPrices);
-    });
-    run();
-    const row = db.prepare('SELECT * FROM medicines WHERE id = @id').get({ id: data['id'] }) as Record<string, unknown>;
+app.get('/api/medicines/:id', (req, res) => {
+  try {
+    const row = db.prepare('SELECT * FROM medicines WHERE id = ?').get(req.params.id) as Record<string, unknown> | undefined;
+    if (!row) return res.status(404).json({ success: false, error: 'Obat tidak ditemukan' });
     res.json({ success: true, data: medicineResponse(db, row) });
   } catch (err: any) {
-    if (err.code === 'SQLITE_CONSTRAINT_UNIQUE') return res.status(400).json({ success: false, error: 'Kode obat sudah digunakan' });
-    if (/Satuan|Customer|Harga customer|Kombinasi|Jumlah custom|Custom price/i.test(String(err.message))) return res.status(400).json({ success: false, error: String(err.message) });
     console.error(err);
     res.status(500).json({ success: false, error: String(err.message) });
   }
 });
 
-app.put('/api/medicines/:id', (req, res) => {
-  try {
-    const b = req.body;
-    if (b.name !== undefined && !b.name?.trim()) return res.status(400).json({ success: false, error: 'Name tidak boleh kosong' });
-    if (b.code !== undefined && !b.code?.trim()) return res.status(400).json({ success: false, error: 'Code tidak boleh kosong' });
-    if (b.category !== undefined && !b.category?.trim()) return res.status(400).json({ success: false, error: 'Category tidak boleh kosong' });
-    if (b.unit !== undefined && !b.unit?.trim()) return res.status(400).json({ success: false, error: 'Unit tidak boleh kosong' });
-    if (b.expiredDate !== undefined && !/^\d{4}-\d{2}-\d{2}$/.test(b.expiredDate)) return res.status(400).json({ success: false, error: 'expired_date harus format YYYY-MM-DD' });
-    if (b.price !== undefined && (typeof b.price !== 'number' || b.price < 0)) return res.status(400).json({ success: false, error: 'Price harus >= 0' });
-    if (b.marginPct !== undefined && (!Number.isFinite(Number(b.marginPct)) || Number(b.marginPct) < 0)) return res.status(400).json({ success: false, error: 'Margin harga normal harus >= 0' });
-    if (b.stock !== undefined && (typeof b.stock !== 'number' || b.stock < 0 || isNaN(b.stock))) return res.status(400).json({ success: false, error: 'Stock harus >= 0' });
+app.post('/api/medicines', async (req, res) => {
+  const b = { ...req.body, id: req.body.id ?? randomUUID() };
+  if (!validOperationId(b.operationId)) return fail(res, 400, 'operationId UUID wajib diisi');
+  if (!b.name?.trim()) return fail(res, 400, 'Name tidak boleh kosong');
+  if (!b.code?.trim()) return fail(res, 400, 'Code tidak boleh kosong');
+  if (!b.category?.trim()) return fail(res, 400, 'Category tidak boleh kosong');
+  if (!b.unit?.trim()) return fail(res, 400, 'Unit tidak boleh kosong');
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(b.expiredDate ?? '')) return fail(res, 400, 'expired_date harus format YYYY-MM-DD');
+  if (typeof b.price !== 'number' || b.price < 0) return fail(res, 400, 'Price harus >= 0');
+  if (!Number.isSafeInteger(Number(b.stock ?? 0)) || Number(b.stock ?? 0) < 0) return fail(res, 400, 'Stok awal harus bilangan bulat tidak negatif');
+  if (b.marginPct !== undefined && (!Number.isFinite(Number(b.marginPct)) || Number(b.marginPct) < 0)) return fail(res, 400, 'Margin harga normal harus >= 0');
+  const { units: rawUnits, customPrices: rawCustomPrices, normalCustomerPrices: rawNormalCustomerPrices, customerPrices: _customerPrices, operationId: _operationId, ...medicineBody } = b;
+  const data = toSQL(medicineBody) as Record<string, unknown>;
+  await executeOperation(req, res, 'medicine_create', ({ operationId, actor }) => {
+    const cols = Object.keys(data);
+    db.prepare(`INSERT INTO medicines (${cols.join(', ')}) VALUES (${cols.map(c => '@' + c).join(', ')})`).run(data);
+    saveMedicineUnits(db, String(data.id), rawUnits, b);
+    saveNormalCustomerPrices(db, String(data.id), rawNormalCustomerPrices);
+    saveCustomPrices(db, String(data.id), rawCustomPrices);
+    const row = db.prepare('SELECT * FROM medicines WHERE id = ?').get(data.id) as Record<string, unknown>;
+    const movements: Record<string, unknown>[] = [];
+    const initialStock = Number(row.stock ?? 0);
+    if (initialStock > 0) {
+      const historyId = randomUUID();
+      const date = new Date().toISOString();
+      db.prepare(`INSERT INTO stock_history (id,medicine_id,medicine_code,medicine_name,type,amount,prev_stock,new_stock,date,note,user_name,item_type,purchase_price,selling_price,operation_id,actor_user_id)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(historyId,row.id,row.code,row.name,'masuk',initialStock,0,initialStock,date,'Stok awal barang baru',actor.name,row.item_type ?? 'obat',row.purchase_price ?? 0,row.price ?? 0,operationId,actor.id);
+      const history = db.prepare('SELECT * FROM stock_history WHERE id=?').get(historyId) as Record<string, unknown>;
+      const historyResponse = toTS(history); historyResponse.user = historyResponse.userName; delete historyResponse.userName;
+      movements.push({ medicineId: row.id, amount: initialStock, prevStock: 0, newStock: initialStock, revision: row.revision, stockHistoryId: historyId, stockHistory: historyResponse });
+    }
+    return { ...medicineResponse(db,row), movements };
+  });
+});
 
-    const existing = db.prepare('SELECT * FROM medicines WHERE id = @id').get({ id: req.params.id }) as Record<string, unknown> | undefined;
-    if (!existing) return res.status(404).json({ success: false, error: 'Obat tidak ditemukan' });
-    const { units: rawUnits, customPrices: rawCustomPrices, normalCustomerPrices: rawNormalCustomerPrices, customerPrices: _customerPrices, ...medicineBody } = b;
+app.put('/api/medicines/:id', async (req, res) => {
+  const b = req.body as Record<string, unknown>;
+  if (Object.prototype.hasOwnProperty.call(b, 'stock')) return fail(res, 400, 'Stok hanya dapat diubah melalui stockAdjustment atau API penyesuaian');
+  if (!validOperationId(b.operationId)) return fail(res, 400, 'operationId UUID wajib diisi');
+  if (!Number.isSafeInteger(Number(b.expectedRevision))) return fail(res, 400, 'expectedRevision wajib berupa bilangan bulat');
+  if (b.name !== undefined && (typeof b.name !== 'string' || !b.name.trim())) return fail(res, 400, 'Name tidak boleh kosong');
+  if (b.code !== undefined && (typeof b.code !== 'string' || !b.code.trim())) return fail(res, 400, 'Code tidak boleh kosong');
+  if (b.category !== undefined && (typeof b.category !== 'string' || !b.category.trim())) return fail(res, 400, 'Category tidak boleh kosong');
+  if (b.unit !== undefined && (typeof b.unit !== 'string' || !b.unit.trim())) return fail(res, 400, 'Unit tidak boleh kosong');
+  if (b.expiredDate !== undefined && !/^\d{4}-\d{2}-\d{2}$/.test(String(b.expiredDate))) return fail(res, 400, 'expired_date harus format YYYY-MM-DD');
+  if (b.price !== undefined && (typeof b.price !== 'number' || b.price < 0)) return fail(res, 400, 'Price harus >= 0');
+  if (b.marginPct !== undefined && (!Number.isFinite(Number(b.marginPct)) || Number(b.marginPct) < 0)) return fail(res, 400, 'Margin harga normal harus >= 0');
+  const stockAdjustment = b.stockAdjustment as Record<string, unknown> | undefined;
+  const { units: rawUnits, customPrices: rawCustomPrices, normalCustomerPrices: rawNormalCustomerPrices, customerPrices: _customerPrices,
+    expectedRevision: _revision, operationId: _operationId, stockAdjustment: _stockAdjustment, ...medicineBody } = b;
+  const data = toSQL(medicineBody) as Record<string, unknown>;
+  delete data.id; delete data.updated_at; delete data.revision;
+  await executeOperation(req, res, 'medicine_update', ({ operationId, actor }) => {
+    const existing = db.prepare('SELECT * FROM medicines WHERE id = ?').get(req.params.id) as Record<string, unknown> | undefined;
+    if (!existing) throw httpError('Obat tidak ditemukan', 404);
+    const expectedRevision = Number(b.expectedRevision);
+    if (Number(existing.revision ?? 1) !== expectedRevision) throw httpError('Data barang berubah sejak form dibuka', 409, 'STALE_REVISION');
+    let newStock: number | undefined;
+    let previousStock = Number(existing.stock);
+    let note = '';
+    if (stockAdjustment) {
+      newStock = Number(stockAdjustment.newStock);
+      note = String(stockAdjustment.note ?? '').trim();
+      if (!Number.isSafeInteger(newStock) || newStock < 0 || !note) throw httpError('Penyesuaian stok memerlukan jumlah dan alasan yang valid');
+    }
     const existingCustomCustomerInheritance = new Map<string, boolean>(
       (db.prepare(`SELECT p.custom_price_id, p.customer_id, p.inherit_parent
-        FROM medicine_custom_price_customers p
-        JOIN medicine_custom_prices cp ON cp.id = p.custom_price_id
+        FROM medicine_custom_price_customers p JOIN medicine_custom_prices cp ON cp.id = p.custom_price_id
         WHERE cp.medicine_id = ?`).all(req.params.id) as Array<{ custom_price_id: string; customer_id: string; inherit_parent?: number }>)
         .map(row => [`${row.custom_price_id}|${row.customer_id}`, Number(row.inherit_parent) === 1]),
     );
-    const data = toSQL(medicineBody) as Record<string, unknown>;
-    delete data['id'];
-    delete data['updated_at'];
-    const setCols = Object.keys(data).map(c => `${c} = @${c}`).join(', ');
-    const run = db.transaction(() => {
-      const updateSql = setCols
-        ? `UPDATE medicines SET ${setCols}, updated_at = @updated_at WHERE id = @_id`
-        : `UPDATE medicines SET updated_at = @updated_at WHERE id = @_id`;
-      db.prepare(updateSql).run({ ...data, _id: req.params.id, updated_at: new Date().toISOString() });
-      if (Array.isArray(rawUnits)) {
-        const current = toTS(existing);
-        saveMedicineUnits(db, req.params.id, rawUnits, { ...current, ...b });
-      } else if (Object.prototype.hasOwnProperty.call(b, 'purchasePrice')) {
-        normalizeMedicinePurchasePrices(db, req.params.id, Number(b.purchasePrice) || 0);
-      }
-      saveNormalCustomerPrices(db, req.params.id, rawNormalCustomerPrices);
-      saveCustomPrices(db, req.params.id, rawCustomPrices, existingCustomCustomerInheritance);
-    });
-    run();
-    const row = db.prepare('SELECT * FROM medicines WHERE id = @id').get({ id: req.params.id }) as Record<string, unknown> | undefined;
-    res.json({ success: true, data: medicineResponse(db, row!) });
-  } catch (err: any) {
-    if (err.code === 'SQLITE_CONSTRAINT_UNIQUE') return res.status(400).json({ success: false, error: 'Kode obat sudah digunakan' });
-    if (/Satuan|Customer|Harga customer|Kombinasi|Jumlah custom|Custom price/i.test(String(err.message))) return res.status(400).json({ success: false, error: String(err.message) });
-    console.error(err);
-    res.status(500).json({ success: false, error: String(err.message) });
-  }
+    const setCols = Object.keys(data).map(column => `${column} = @${column}`).join(', ');
+    const newRevision = expectedRevision + 1;
+    const update = db.prepare(`UPDATE medicines SET ${setCols ? `${setCols},` : ''}
+      ${newStock === undefined ? '' : 'stock=@stock,'} revision=revision+1,updated_at=@updated_at
+      WHERE id=@_id AND revision=@_revision`);
+    const changed = update.run({ ...data, ...(newStock === undefined ? {} : { stock: newStock }), _id: req.params.id, _revision: expectedRevision, updated_at: new Date().toISOString() });
+    if (changed.changes !== 1) throw httpError('Data barang berubah sejak form dibuka', 409, 'STALE_REVISION');
+    if (Array.isArray(rawUnits)) saveMedicineUnits(db, req.params.id, rawUnits, { ...toTS(existing), ...b });
+    else if (Object.prototype.hasOwnProperty.call(b, 'purchasePrice')) normalizeMedicinePurchasePrices(db, req.params.id, Number(b.purchasePrice) || 0);
+    saveNormalCustomerPrices(db, req.params.id, rawNormalCustomerPrices);
+    saveCustomPrices(db, req.params.id, rawCustomPrices, existingCustomCustomerInheritance);
+    const movements: Record<string, unknown>[] = [];
+    if (newStock !== undefined && newStock !== previousStock) {
+      const historyId = randomUUID();
+      const date = new Date().toISOString();
+      db.prepare(`INSERT INTO stock_history (id,medicine_id,medicine_code,medicine_name,type,amount,prev_stock,new_stock,date,note,user_name,item_type,no_batch,operation_id,actor_user_id)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(historyId,existing.id,data.code ?? existing.code,data.name ?? existing.name,'penyesuaian',newStock-previousStock,previousStock,newStock,date,note,actor.name,data.item_type ?? existing.item_type, data.no_batch ?? existing.no_batch,operationId,actor.id);
+      movements.push({ medicineId: existing.id, amount: newStock - previousStock, prevStock: previousStock, newStock, revision: newRevision, stockHistoryId: historyId });
+    }
+    const row = db.prepare('SELECT * FROM medicines WHERE id = ?').get(req.params.id) as Record<string, unknown>;
+    return { ...medicineResponse(db,row), movements };
+  });
 });
 
 app.delete('/api/medicines/:id', (req, res) => {
@@ -1992,9 +2594,9 @@ app.delete('/api/medicines/:id', (req, res) => {
     const inTrxItems = (db.prepare('SELECT COUNT(*) as cnt FROM transaction_items WHERE medicine_id = @id').get({ id: req.params.id }) as { cnt: number }).cnt;
     const inStockHistory = (db.prepare('SELECT COUNT(*) as cnt FROM stock_history WHERE medicine_id = @id').get({ id: req.params.id }) as { cnt: number }).cnt;
 
-    if (inTrxItems > 0 || inStockHistory > 0) {
+    if (Number(medicine.stock) > 0 || inTrxItems > 0 || inStockHistory > 0) {
       // Soft delete — referenced elsewhere
-      db.prepare('UPDATE medicines SET is_active = 0, updated_at = @updated_at WHERE id = @id')
+      db.prepare('UPDATE medicines SET is_active = 0, revision=revision+1, updated_at = @updated_at WHERE id = @id')
         .run({ id: req.params.id, updated_at: new Date().toISOString() });
     } else {
       db.prepare('DELETE FROM medicines WHERE id = @id').run({ id: req.params.id });
@@ -2057,67 +2659,190 @@ function fetchTransactionWithItems(id: string): Record<string, unknown> | null {
   return tx;
 }
 
-app.get('/api/transactions', (_req, res) => {
+app.get('/api/dashboard/summary', (req, res) => {
   try {
-    const rows = db.prepare(`    SELECT t.*,
-      ti.medicine_id AS ti_medicine_id, ti.medicine_code AS ti_medicine_code,
-      ti.medicine_name AS ti_medicine_name, ti.unit AS ti_unit,
-      ti.price AS ti_price, ti.qty AS ti_qty, ti.subtotal AS ti_subtotal,
-      ti.is_ppn AS ti_is_ppn, ti.ppn_rate AS ti_ppn_rate,
-      ti.item_type AS ti_item_type, ti.unit_multiplier AS ti_unit_multiplier,
-      ti.unit_id AS ti_unit_id,
-      ti.purchase_price AS ti_purchase_price, ti.no_batch AS ti_no_batch,
-      ti.customer_id AS ti_customer_id, ti.customer_name AS ti_customer_name,
-      ti.price_source AS ti_price_source,
-       ti.pricing_mode AS ti_pricing_mode, ti.custom_price_id AS ti_custom_price_id,
-       ti.custom_quantity AS ti_custom_quantity, ti.custom_unit AS ti_custom_unit,
-       ti.custom_total_price AS ti_custom_total_price,
-       ti.margin_pct AS ti_margin_pct, ti.bhp_amount AS ti_bhp_amount,
-       ti.profit_amount AS ti_profit_amount
+    const from = String(req.query.from ?? '');
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(from)) return fail(res, 400, 'Tanggal mulai tidak valid');
+    const jakartaToday = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Jakarta', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
+    const totals = db.prepare(`SELECT COUNT(*) AS transaction_count,
+        SUM(CASE WHEN status='Selesai' THEN 1 ELSE 0 END) AS completed_count,
+        SUM(CASE WHEN status='Selesai' AND is_prescription=1 THEN 1 ELSE 0 END) AS prescription_count
+      FROM transactions`).get() as Record<string, number | null>;
+    const daily = db.prepare(`SELECT date(t.date,'+7 hours') AS day,
+        COUNT(*) AS transactions_count, SUM(t.total_amount) AS revenue,
+        SUM(COALESCE(i.items_count,0)) AS items_count
       FROM transactions t
-      LEFT JOIN transaction_items ti ON ti.transaction_id = t.id
-      ORDER BY t.date DESC
-    `).all() as Record<string, unknown>[];
-
-    const txMap = new Map<string, Record<string, unknown>>();
-    for (const row of rows) {
-      const headerRow = Object.fromEntries(Object.entries(row).filter(([k]) => !k.startsWith('ti_')));
-      if (!txMap.has(row.id as string)) {
-        txMap.set(row.id as string, { ...toTS(headerRow), items: [] });
-      }
-      if (row.ti_medicine_id) {
-        (txMap.get(row.id as string)!.items as unknown[]).push(toTS({
-          medicine_id: row.ti_medicine_id, medicine_code: row.ti_medicine_code,
-          medicine_name: row.ti_medicine_name, unit: row.ti_unit,
-          price: row.ti_price, qty: row.ti_qty, subtotal: row.ti_subtotal,
-          is_ppn: row.ti_is_ppn, ppn_rate: row.ti_ppn_rate,
-          item_type: row.ti_item_type, unit_multiplier: row.ti_unit_multiplier,
-          unit_id: row.ti_unit_id,
-          purchase_price: row.ti_purchase_price, no_batch: row.ti_no_batch,
-          customer_id: row.ti_customer_id, customer_name: row.ti_customer_name, price_source: row.ti_price_source,
-           pricing_mode: row.ti_pricing_mode, custom_price_id: row.ti_custom_price_id,
-           custom_quantity: row.ti_custom_quantity, custom_unit: row.ti_custom_unit,
-           custom_total_price: row.ti_custom_total_price,
-           margin_pct: row.ti_margin_pct, bhp_amount: row.ti_bhp_amount,
-           profit_amount: row.ti_profit_amount,
-        }, { stripId: true }));
-      }
-    }
-    res.json({ success: true, data: Array.from(txMap.values()) });
+      LEFT JOIN (SELECT transaction_id, SUM(qty * COALESCE(unit_multiplier,1) * CASE WHEN pricing_mode='custom' THEN COALESCE(custom_quantity,1) ELSE 1 END) AS items_count
+        FROM transaction_items GROUP BY transaction_id) i ON i.transaction_id=t.id
+      WHERE t.status='Selesai' AND date(t.date,'+7 hours') BETWEEN ? AND ?
+      GROUP BY date(t.date,'+7 hours') ORDER BY day`).all(from, jakartaToday) as Array<Record<string, unknown>>;
+    const hourly = db.prepare(`SELECT strftime('%H',t.date,'+7 hours') AS hour, COUNT(*) AS transactions_count, SUM(t.total_amount) AS revenue,
+        SUM(COALESCE(i.items_count,0)) AS items_count
+      FROM transactions t LEFT JOIN (SELECT transaction_id, SUM(qty * COALESCE(unit_multiplier,1) * CASE WHEN pricing_mode='custom' THEN COALESCE(custom_quantity,1) ELSE 1 END) AS items_count
+        FROM transaction_items GROUP BY transaction_id) i ON i.transaction_id=t.id
+      WHERE t.status='Selesai' AND date(t.date,'+7 hours')=? GROUP BY hour ORDER BY hour`).all(jakartaToday) as Array<Record<string, unknown>>;
+    const recent = (db.prepare('SELECT id FROM transactions ORDER BY date DESC,id DESC LIMIT 5').all() as Array<{ id: string }>)
+      .map(row => fetchTransactionWithItems(row.id)).filter((row): row is Record<string, unknown> => Boolean(row));
+    res.json({ success: true, data: { ...totals, daily, hourly, recent } });
   } catch (err: any) {
     console.error(err);
     res.status(500).json({ success: false, error: String(err.message) });
   }
 });
 
-app.post('/api/transactions', (req, res) => {
+app.get('/api/transactions', (_req, res) => {
+  return fail(res, 410, 'Gunakan /api/transactions/page agar hasil tetap berpaginasi', 'PAGINATION_REQUIRED');
+});
+
+app.get('/api/transactions/page', (req, res) => {
+  try {
+    const clauses: string[] = [];
+    const params: unknown[] = [];
+    const add = (condition: string, value: unknown) => { clauses.push(condition); params.push(value); };
+    const from = String(req.query.from ?? '');
+    const to = String(req.query.to ?? '');
+    const search = String(req.query.search ?? '').trim().slice(0, 120);
+    const status = String(req.query.status ?? 'all');
+    const method = String(req.query.method ?? 'all');
+    const cashier = String(req.query.cashier ?? 'all');
+    const tax = String(req.query.tax ?? 'all');
+    const prescription = String(req.query.prescription ?? 'all');
+    const doctor = String(req.query.doctor ?? 'all');
+    const customer = String(req.query.customer ?? 'all');
+    const doctorId = String(req.query.doctorId ?? '');
+    const customerId = String(req.query.customerId ?? '');
+    const medicineId = String(req.query.medicineId ?? '');
+    const itemType = String(req.query.itemType ?? 'all');
+    const taxTypeSql = "COALESCE(NULLIF(t.tax_type,''), CASE WHEN COALESCE(t.ppn_amount,0)>0 OR COALESCE(t.ppn_rate,0)>0 THEN 'PPN' ELSE 'NON_PPN' END)";
+    if (from && /^\d{4}-\d{2}-\d{2}$/.test(from)) add("date(t.date,'+7 hours') >= ?", from);
+    if (to && /^\d{4}-\d{2}-\d{2}$/.test(to)) add("date(t.date,'+7 hours') <= ?", to);
+    if (search) { clauses.push('(lower(t.trx_no) LIKE ? OR lower(t.customer_name) LIKE ? OR lower(t.doctor_name) LIKE ? OR lower(t.cashier_name) LIKE ?)'); params.push(...Array(4).fill(`%${search.toLocaleLowerCase()}%`)); }
+    if (status === 'Selesai' || status === 'Dibatalkan') add('t.status = ?', status);
+    if (['Tunai', 'QRIS', 'Transfer'].includes(method)) add('t.payment_method = ?', method);
+    if (cashier && cashier !== 'all') add('lower(t.cashier_name) = ?', cashier.toLocaleLowerCase());
+    if (doctor && doctor !== 'all') add('lower(t.doctor_name) = ?', doctor.toLocaleLowerCase());
+    if (customer && customer !== 'all') add('lower(t.customer_name) = ?', customer.toLocaleLowerCase());
+    if (doctorId) add('t.doctor_id = ?', doctorId);
+    if (customerId) add('t.customer_id = ?', customerId);
+    if (medicineId) { clauses.push('EXISTS (SELECT 1 FROM transaction_items filter_ti WHERE filter_ti.transaction_id=t.id AND filter_ti.medicine_id=?)'); params.push(medicineId); }
+    if (itemType === 'obat' || itemType === 'non_obat') {
+      clauses.push("EXISTS (SELECT 1 FROM transaction_items filter_ti LEFT JOIN medicines filter_m ON filter_m.id=filter_ti.medicine_id WHERE filter_ti.transaction_id=t.id AND COALESCE(NULLIF(filter_ti.item_type,''),NULLIF(filter_m.item_type,''),'obat')=?)");
+      params.push(itemType);
+    }
+    if (tax === 'PPN' || tax === 'NON_PPN') add(`${taxTypeSql} = ?`, tax);
+    if (prescription === 'resep') clauses.push('t.is_prescription = 1');
+    if (prescription === 'non-resep') clauses.push('t.is_prescription = 0');
+    const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
+    const page = Math.max(1, Math.floor(Number(req.query.page) || 1));
+    const pageSize = Math.min(100, Math.max(1, Math.floor(Number(req.query.pageSize) || 20)));
+    const total = (db.prepare(`SELECT COUNT(*) AS total FROM transactions t ${where}`).get(...params) as { total: number }).total;
+    const summary = db.prepare(`SELECT
+        COALESCE(SUM(CASE WHEN t.status='Selesai' THEN t.total_amount ELSE 0 END),0) AS total_sales,
+        COALESCE(SUM(CASE WHEN t.status='Selesai' AND t.is_prescription=1 THEN t.total_amount ELSE 0 END),0) AS prescription_sales,
+        COALESCE(SUM(CASE WHEN t.status='Selesai' AND ${taxTypeSql}='PPN' THEN t.ppn_amount ELSE 0 END),0) AS total_ppn,
+        COALESCE(SUM(CASE WHEN t.status='Selesai' AND ${taxTypeSql}='NON_PPN' THEN t.total_amount ELSE 0 END),0) AS total_non_ppn,
+        SUM(CASE WHEN t.status='Selesai' THEN 1 ELSE 0 END) AS completed_count,
+        SUM(CASE WHEN t.status='Selesai' AND t.is_prescription=1 THEN 1 ELSE 0 END) AS prescription_count,
+        SUM(CASE WHEN t.status='Dibatalkan' THEN 1 ELSE 0 END) AS cancelled_count
+      FROM transactions t ${where}`).get(...params) as Record<string, number | null>;
+    const ids = (db.prepare(`SELECT t.id FROM transactions t ${where} ORDER BY t.date DESC,t.id DESC LIMIT ? OFFSET ?`)
+      .all(...params, pageSize, (page - 1) * pageSize) as Array<{ id: string }>).map(row => row.id);
+    const rows = ids.map(fetchTransactionWithItems).filter((row): row is Record<string, unknown> => Boolean(row));
+    const cashiers = (db.prepare("SELECT DISTINCT cashier_name FROM transactions WHERE COALESCE(cashier_name,'')<>'' ORDER BY cashier_name COLLATE NOCASE")
+      .all() as Array<{ cashier_name: string }>).map(row => row.cashier_name);
+    res.json({ success: true, data: { rows, total, page, pageSize, summary, cashiers } });
+  } catch (err: any) {
+    console.error(err);
+    res.status(500).json({ success: false, error: String(err.message) });
+  }
+});
+
+app.get('/api/reports/snapshot', (req, res) => {
+  const from = String(req.query.from ?? '');
+  const to = String(req.query.to ?? '');
+  const includeHistory = req.query.history !== '0';
+  const validDate = (value: string) => /^\d{4}-\d{2}-\d{2}$/.test(value) && !Number.isNaN(Date.parse(`${value}T00:00:00Z`)) && new Date(`${value}T00:00:00Z`).toISOString().slice(0, 10) === value;
+  if (!validDate(from) || !validDate(to) || from > to) return fail(res, 400, 'Rentang tanggal snapshot tidak valid');
+  try {
+    const readSnapshot = db.transaction(() => {
+      const asOf = new Date().toISOString();
+      const transactionIds = (db.prepare("SELECT id FROM transactions WHERE date(date,'+7 hours') BETWEEN ? AND ? ORDER BY date DESC,id DESC").all(from, to) as Array<{ id: string }>).map(row => row.id);
+      const transactions = transactionIds.map(fetchTransactionWithItems).filter((row): row is Record<string, unknown> => Boolean(row));
+      const stockHistory = includeHistory ? (db.prepare("SELECT * FROM stock_history WHERE date(date,'+7 hours') BETWEEN ? AND ? ORDER BY updated_at DESC,date DESC,id DESC").all(from, to) as Record<string, unknown>[]).map(row => {
+        const value = toTS(row); value.user = value.userName; delete value.userName; return value;
+      }) : [];
+      const cashFlows = (db.prepare("SELECT * FROM cash_flows WHERE date(date,'+7 hours') BETWEEN ? AND ? ORDER BY date DESC,id DESC").all(from, to) as Record<string, unknown>[]).map(row => toTS(row));
+      return { from, to, asOf, transactions, stockHistory, cashFlows };
+    });
+    res.json({ success: true, data: readSnapshot.deferred() });
+  } catch (err: any) {
+    console.error(err);
+    res.status(500).json({ success: false, error: String(err.message) });
+  }
+});
+
+app.post('/api/transactions', async (req, res) => {
   try {
     const body = req.body as Record<string, unknown>;
-    const items = (body.items ?? []) as Record<string, unknown>[];
-
-    // Build header row (exclude items[]), ensure id exists
-    const headerInput = Object.fromEntries(Object.entries(body).filter(([k]) => k !== 'items'));
-    if (!headerInput.id) headerInput.id = randomUUID();
+    const items = Array.isArray(body.items) ? body.items as Record<string, unknown>[] : [];
+    if (!items.length) throw httpError('Transaksi harus memiliki minimal satu barang');
+    if (!validOperationId(body.operationId)) throw httpError('operationId UUID wajib diisi');
+    const operationId = body.operationId;
+    const actor = getActor(req as AuthRequest);
+    const businessPayload = { ...body };
+    delete businessPayload.operationId;
+    const hash = payloadHash(businessPayload);
+    // User identity, clock and invoice counter are owned by the server.
+    const headerInput = Object.fromEntries(Object.entries(body).filter(([k]) => !['items','operationId','id','trxNo','date','cashierName','cashierUsername','status','cancelledBy','cancelledAt'].includes(k)));
+    const rawSubtotal = items.reduce((sum, item) => sum + Number(item.subtotal ?? 0), 0);
+    const isPrescription = booleanValue(body.isPrescription, false);
+    const markupRate = isPrescription ? Number(body.prescriptionMarkupRate ?? 0) : 0;
+    const racikanFee = isPrescription ? Number(body.prescriptionRacikanFee ?? 0) : 0;
+    if (!Number.isFinite(rawSubtotal) || rawSubtotal < 0 || !Number.isFinite(markupRate) || markupRate < 0 || !Number.isFinite(racikanFee) || racikanFee < 0) {
+      throw httpError('Nilai transaksi tidak valid');
+    }
+    const subtotalWithFees = rawSubtotal + Math.round(rawSubtotal * markupRate / 100) + racikanFee;
+    const requestedTaxType = body.taxType === 'NON_PPN' ? 'NON_PPN' : 'PPN';
+    const taxRate = requestedTaxType === 'PPN' ? Number(body.ppnRate ?? 11) : 0;
+    const ppnIncluded = booleanValue(body.isPpnIncluded, true);
+    if (!Number.isFinite(taxRate) || taxRate < 0 || taxRate > 100) throw httpError('Tarif PPN tidak valid');
+    const ppnSubtotal = items.filter(item => item.isPpn !== false).reduce((sum, item) => sum + Number(item.subtotal ?? 0), 0);
+    const ppnBase = rawSubtotal > 0 ? Math.round(subtotalWithFees * ppnSubtotal / rawSubtotal) : 0;
+    const nonPpnBase = subtotalWithFees - ppnBase;
+    let dppAmount = subtotalWithFees;
+    let ppnAmount = 0;
+    let totalAmount = subtotalWithFees;
+    if (requestedTaxType === 'PPN' && taxRate > 0) {
+      if (ppnIncluded) {
+        const ppnDpp = Math.round(ppnBase / (1 + taxRate / 100));
+        ppnAmount = ppnBase - ppnDpp;
+        dppAmount = ppnDpp + nonPpnBase;
+      } else {
+        ppnAmount = Math.round(ppnBase * taxRate / 100);
+        totalAmount += ppnAmount;
+      }
+    }
+    const finalTaxType = requestedTaxType === 'PPN' && ppnAmount > 0 ? 'PPN' : 'NON_PPN';
+    const paymentAmount = Number(body.paymentAmount ?? 0);
+    if (!Number.isFinite(paymentAmount) || paymentAmount < totalAmount) throw httpError('Pembayaran kurang dari total transaksi');
+    headerInput.totalAmount = totalAmount;
+    headerInput.paymentAmount = paymentAmount;
+    headerInput.changeAmount = Math.max(0, paymentAmount - totalAmount);
+    headerInput.prescriptionMarkupRate = markupRate;
+    headerInput.prescriptionMarkupAmount = isPrescription ? Math.round(rawSubtotal * markupRate / 100) : 0;
+    headerInput.prescriptionRacikanFee = racikanFee;
+    headerInput.isPrescription = isPrescription;
+    headerInput.taxType = finalTaxType;
+    headerInput.ppnRate = finalTaxType === 'PPN' ? taxRate : 0;
+    headerInput.dppAmount = dppAmount;
+    headerInput.ppnAmount = ppnAmount;
+    headerInput.isPpnIncluded = ppnIncluded;
+    headerInput.id = randomUUID();
+    headerInput.date = new Date().toISOString();
+    headerInput.cashierName = actor.name;
+    headerInput.cashierUsername = actor.username;
+    headerInput.status = 'Selesai';
+    headerInput.operationId = operationId;
     const customerIds = [...new Set(items.filter(item => item['priceSource'] === 'customer' && item['customerId']).map(item => String(item['customerId'])))];
     if (customerIds.length > 1) throw new Error('Satu transaksi tidak dapat memakai lebih dari satu customer harga khusus');
     const customerPricedItem = items.find(item => item['priceSource'] === 'customer' && item['customerId']);
@@ -2129,9 +2854,33 @@ app.post('/api/transactions', (req, res) => {
       headerInput.customerName = customer.name;
       headerInput.customerMemberNo = customer.member_no;
     }
-    const headerRow = toSQL(headerInput);
+    const headerRow = toSQL(headerInput) as Record<string, unknown>;
 
-    const runCreate = db.transaction((payload: { header: Record<string, unknown>; items: Record<string, unknown>[] }) => {
+    const runCreate = db.transaction((payload: { header: Record<string, unknown>; items: Record<string, unknown>[]; operationId: string; actor: AuthenticatedUser; hash: string }) => {
+      const previous = db.prepare('SELECT actor_user_id,payload_hash,result_json FROM inventory_operations WHERE id = ?').get(payload.operationId) as Record<string, unknown> | undefined;
+      if (previous) {
+        if (previous.actor_user_id !== payload.actor.id || previous.payload_hash !== payload.hash) throw httpError('operationId sudah dipakai untuk payload lain', 409, 'IDEMPOTENCY_CONFLICT');
+        return JSON.parse(String(previous.result_json)) as Record<string, unknown>;
+      }
+      const dateParts = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Jakarta', year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(new Date());
+      const day = `${dateParts.find(part => part.type === 'year')?.value}-${dateParts.find(part => part.type === 'month')?.value}-${dateParts.find(part => part.type === 'day')?.value}`;
+      db.prepare('INSERT OR IGNORE INTO transaction_counters (day,last_number) VALUES (?,0)').run(day);
+      const prefix = `TRX-${day.replace(/-/g, '')}-`;
+      const legacyMaximum = (db.prepare(`SELECT COALESCE(MAX(CAST(substr(trx_no, length(?) + 1) AS INTEGER)),0) AS maximum
+        FROM transactions WHERE trx_no LIKE ? || '%'`).get(prefix, prefix) as { maximum: number }).maximum;
+      db.prepare('UPDATE transaction_counters SET last_number = MAX(last_number, ?) + 1 WHERE day = ?').run(legacyMaximum, day);
+      const serial = (db.prepare('SELECT last_number FROM transaction_counters WHERE day = ?').get(day) as { last_number: number }).last_number;
+      payload.header['trx_no'] = `TRX-${day.replace(/-/g, '')}-${String(serial).padStart(3, '0')}`;
+      payload.header['date'] = new Date().toISOString();
+      payload.header['cashier_name'] = payload.actor.name;
+      payload.header['cashier_username'] = payload.actor.username;
+      const headerCustomerId = payload.header['customer_id'];
+      if (headerCustomerId) {
+        const customer = db.prepare("SELECT name,member_no FROM customers WHERE id=? AND status='Aktif'").get(headerCustomerId) as { name: string; member_no: string } | undefined;
+        if (!customer) throw httpError('Customer tidak aktif atau tidak ditemukan');
+        payload.header['customer_name'] = customer.name;
+        payload.header['customer_member_no'] = customer.member_no;
+      }
       // 1. INSERT header
       const hCols = Object.keys(payload.header);
       db.prepare(`INSERT INTO transactions (${hCols.join(', ')}) VALUES (${hCols.map(c => '@' + c).join(', ')})`).run(payload.header);
@@ -2139,6 +2888,7 @@ app.post('/api/transactions', (req, res) => {
       // 2. INSERT items + 3. UPDATE stock + 4. INSERT stock_history
       const stockAtStart = new Map<string, number>();
       const requestedStockByMedicine = new Map<string, number>();
+      const movements: Record<string, unknown>[] = [];
       let costAmount = 0;
       let obatCostAmount = 0;
       let nonObatCostAmount = 0;
@@ -2175,7 +2925,7 @@ app.post('/api/transactions', (req, res) => {
         const priceSource = item['priceSource'] === 'customer' ? 'customer' : 'normal';
         const customerId = item['customerId'] as string | undefined;
         const customPriceId = item['customPriceId'] as string | undefined;
-        const customQuantity = Math.max(1, Number(item['customQuantity'] ?? 1));
+        const customQuantity = Number(item['customQuantity'] ?? 1);
         const normalProfile = primaryUnit && String(unit['id']) === String(primaryUnit['id'])
           ? { price: Number(med['price'] ?? 0), marginPct: Number(med['margin_pct'] ?? 0), bhpAmount: Number(med['bhp_amount'] ?? 0) }
           : configuredUnitSellingPrice(db, medicineId, String(unit['id']));
@@ -2228,7 +2978,7 @@ app.post('/api/transactions', (req, res) => {
 
         const price = Number(item['price']);
         const expectedSubtotal = pricingMode === 'legacy' ? qty * unitMultiplier * price : qty * price;
-        if (!Number.isFinite(price) || price < 0 || !Number.isFinite(qty) || qty <= 0 || !Number.isFinite(unitMultiplier) || unitMultiplier <= 0) {
+        if (!Number.isFinite(price) || price < 0 || !Number.isSafeInteger(qty) || qty <= 0 || !Number.isSafeInteger(unitMultiplier) || unitMultiplier <= 0 || !Number.isSafeInteger(customQuantity) || customQuantity <= 0) {
           throw new Error('Rincian harga atau jumlah transaksi tidak valid');
         }
         if (Number(item['subtotal']) !== expectedSubtotal) {
@@ -2276,23 +3026,25 @@ app.post('/api/transactions', (req, res) => {
 
         if (med) {
           const baseQty = pricingMode === 'custom' ? qty * customQuantity * unitMultiplier : qty * unitMultiplier;
+          if (!Number.isSafeInteger(baseQty) || baseQty <= 0) throw httpError('Konversi jumlah transaksi tidak aman');
           const initialStock = stockAtStart.has(medicineId)
             ? stockAtStart.get(medicineId) as number
             : Number(med['stock'] ?? 0);
           stockAtStart.set(medicineId, initialStock);
           const requestedStock = (requestedStockByMedicine.get(medicineId) || 0) + baseQty;
-          if (requestedStock > initialStock) throw new Error(`Stok item tidak mencukupi: membutuhkan ${requestedStock} satuan dasar, tersedia ${initialStock}`);
+          if (requestedStock > initialStock) throw httpError(`Stok item tidak mencukupi: membutuhkan ${requestedStock} satuan dasar, tersedia ${initialStock}`, 409, 'INSUFFICIENT_STOCK');
           requestedStockByMedicine.set(medicineId, requestedStock);
           const prevStock = initialStock - (requestedStock - baseQty);
           const newStock = prevStock - baseQty;
-          db.prepare('UPDATE medicines SET stock = stock - ?, updated_at = ? WHERE id = ?').run(baseQty, new Date().toISOString(), medicineId);
+          const stockUpdate = db.prepare('UPDATE medicines SET stock = stock - ?, revision = revision + 1, updated_at = ? WHERE id = ? AND stock >= ?').run(baseQty, new Date().toISOString(), medicineId, baseQty);
+          if (stockUpdate.changes !== 1) throw httpError(`Stok item tidak mencukupi: ${med['medicine_name']}`, 409, 'INSUFFICIENT_STOCK');
 
           // 4. INSERT stock_history type='keluar' (snapshot batch number with the movement)
           db.prepare(`
             INSERT INTO stock_history
-              (id, medicine_id, medicine_code, medicine_name, type, amount, prev_stock, new_stock, date, note, user_name, item_type, purchase_price, selling_price, margin_pct, bhp_amount, no_batch, input_unit_id, input_unit, input_qty, input_multiplier)
+              (id, medicine_id, medicine_code, medicine_name, type, amount, prev_stock, new_stock, date, note, user_name, item_type, purchase_price, selling_price, margin_pct, bhp_amount, no_batch, input_unit_id, input_unit, input_qty, input_multiplier, operation_id, transaction_id, actor_user_id)
             VALUES
-              (@id, @medicine_id, @medicine_code, @medicine_name, @type, @amount, @prev_stock, @new_stock, @date, @note, @user_name, @item_type, @purchase_price, @selling_price, @margin_pct, @bhp_amount, @no_batch, @input_unit_id, @input_unit, @input_qty, @input_multiplier)
+              (@id, @medicine_id, @medicine_code, @medicine_name, @type, @amount, @prev_stock, @new_stock, @date, @note, @user_name, @item_type, @purchase_price, @selling_price, @margin_pct, @bhp_amount, @no_batch, @input_unit_id, @input_unit, @input_qty, @input_multiplier, @operation_id, @transaction_id, @actor_user_id)
           `).run({
             id: randomUUID(),
             medicine_id: medicineId,
@@ -2315,7 +3067,14 @@ app.post('/api/transactions', (req, res) => {
             input_unit: unit['unit'],
             input_qty: pricingMode === 'custom' ? qty * customQuantity : qty,
             input_multiplier: unitMultiplier,
+            operation_id: payload.operationId,
+            transaction_id: payload.header['id'],
+            actor_user_id: payload.actor.id,
           });
+          const history = db.prepare('SELECT * FROM stock_history WHERE transaction_id=? AND medicine_id=? AND type=\'keluar\' ORDER BY rowid DESC LIMIT 1').get(payload.header['id'], medicineId) as Record<string, unknown>;
+          const historyResponse = toTS(history); historyResponse.user = historyResponse.userName; delete historyResponse.userName;
+          const currentRevision = (db.prepare('SELECT revision FROM medicines WHERE id=?').get(medicineId) as { revision: number }).revision;
+          movements.push({ medicineId, amount: baseQty, prevStock, newStock, revision: currentRevision, stockHistory: historyResponse });
         }
       }
 
@@ -2341,59 +3100,66 @@ app.post('/api/transactions', (req, res) => {
       if (isPrescription && doctorId) {
         db.prepare('UPDATE doctors SET total_prescriptions = total_prescriptions + 1 WHERE id = ?').run(doctorId);
       }
+      const created = fetchTransactionWithItems(String(payload.header['id']));
+      if (!created) throw new Error('Transaksi tidak dapat dibaca setelah ditulis');
+      const committedAt = new Date().toISOString();
+      const response = { ...created, operationId: payload.operationId, committedAt, movements };
+      db.prepare(`INSERT INTO inventory_operations (id,kind,actor_user_id,payload_hash,reference,committed_at,result_json)
+        VALUES (?,?,?,?,?,?,?)`).run(payload.operationId, 'sale', payload.actor.id, payload.hash, String(payload.header['trx_no']), committedAt, JSON.stringify(response));
+      return response;
     });
 
-    runCreate({ header: headerRow as Record<string, unknown>, items });
-
-    const created = fetchTransactionWithItems(headerRow['id'] as string);
+    const created = await withWriteRetry(() => runCreate.immediate({ header: headerRow, items, operationId, actor, hash }));
     res.json({ success: true, data: created });
   } catch (err: any) {
-    console.error(err);
     const message = String(err?.message ?? err);
     const clientError = /Harga customer|Customer|Subtotal|Rincian harga|Harga umum|Item transaksi|Satuan|Stok/.test(message);
-    res.status(clientError ? 400 : 500).json({ success: false, error: message });
+    const status = err.statusCode ?? (clientError ? 400 : 500);
+    if (status >= 500) console.error(err);
+    res.status(status).json({ success: false, error: message, ...(err.code ? { code: err.code } : {}) });
   }
 });
 
-app.put('/api/transactions/:id/cancel', (req, res) => {
-  try {
-    const { id } = req.params;
-    const existing = db.prepare('SELECT status FROM transactions WHERE id = ?').get(id) as Record<string, unknown> | undefined;
-    if (!existing) return res.status(404).json({ success: false, error: 'Transaksi tidak ditemukan' });
-    if (existing['status'] === 'Dibatalkan') {
-      return res.status(400).json({ success: false, error: 'Transaksi sudah dibatalkan' });
-    }
-
-    const b = req.body as Record<string, unknown>;
-    // Accept both snake_case and camelCase from frontend
-    const cancelReason = (b['cancel_reason'] ?? b['cancelReason'] ?? '') as string;
-    const cancelledBy = (b['cancelled_by'] ?? b['cancelledBy'] ?? '') as string;
-    const cancelledAt = new Date().toISOString();
-
-    const runCancel = db.transaction(() => {
-      db.prepare(`UPDATE transactions SET status='Dibatalkan', cancel_reason=?, cancelled_by=?, cancelled_at=? WHERE id=?`)
-        .run(cancelReason, cancelledBy, cancelledAt, id);
-
-      // Restore stock for each item
-      const txItems = db.prepare('SELECT medicine_id, qty, unit_multiplier, pricing_mode, custom_quantity FROM transaction_items WHERE transaction_id = ?')
-        .all(id) as { medicine_id: string; qty: number; unit_multiplier: number | null; pricing_mode?: string; custom_quantity?: number | null }[];
-      for (const item of txItems) {
-        const unitMultiplier = Math.max(1, Number(item.unit_multiplier) || 1);
-        const packageQuantity = item.pricing_mode === 'custom' ? Math.max(1, Number(item.custom_quantity) || 1) : 1;
-        db.prepare('UPDATE medicines SET stock = stock + ?, updated_at = ? WHERE id = ?')
-          .run(item.qty * packageQuantity * unitMultiplier, new Date().toISOString(), item.medicine_id);
-      }
-    });
-
-    runCancel();
-
-    const updated = fetchTransactionWithItems(id);
-    res.json({ success: true, data: updated });
-  } catch (err: any) {
-    console.error(err);
-    res.status(500).json({ success: false, error: String(err.message) });
+app.put('/api/transactions/:id/cancel', async (req, res) => executeOperation(req, res, 'cancellation', ({ operationId, actor, body }) => {
+  const id = String(req.params.id);
+  const existing = db.prepare('SELECT * FROM transactions WHERE id = ?').get(id) as Record<string, unknown> | undefined;
+  if (!existing) throw httpError('Transaksi tidak ditemukan', 404);
+  if (existing.status === 'Dibatalkan') return { ...(fetchTransactionWithItems(id) ?? {}), alreadyCancelled: true, movements: [] };
+  const cancelledAt = new Date().toISOString();
+  const reason = String(body.cancel_reason ?? body.cancelReason ?? '').trim();
+  const changed = db.prepare(`UPDATE transactions SET status='Dibatalkan', cancel_reason=?, cancelled_by=?, cancelled_at=?
+    WHERE id=? AND status='Selesai'`).run(reason, actor.name, cancelledAt, id);
+  if (changed.changes !== 1) return { ...(fetchTransactionWithItems(id) ?? {}), alreadyCancelled: true, movements: [] };
+  const txItems = db.prepare(`SELECT ti.medicine_id,MAX(ti.medicine_code) AS medicine_code,MAX(ti.medicine_name) AS medicine_name,
+      SUM(ti.qty * COALESCE(ti.unit_multiplier,1) * CASE WHEN ti.pricing_mode='custom' THEN COALESCE(ti.custom_quantity,1) ELSE 1 END) AS amount,
+      (SELECT sh.id FROM stock_history sh WHERE sh.transaction_id=ti.transaction_id AND sh.medicine_id=ti.medicine_id AND sh.type='keluar' LIMIT 1) AS source_history_id
+    FROM transaction_items ti WHERE ti.transaction_id=? GROUP BY ti.medicine_id ORDER BY ti.medicine_id`).all(id) as Array<Record<string, unknown>>;
+  const movements: Record<string, unknown>[] = [];
+  for (const item of txItems) {
+    const amount = Number(item.amount);
+    if (!Number.isSafeInteger(amount) || amount <= 0) throw httpError('Snapshot jumlah pembatalan tidak valid', 409);
+    const medicine = db.prepare('SELECT stock,revision,item_type FROM medicines WHERE id=?').get(item.medicine_id) as Record<string, unknown> | undefined;
+    if (!medicine) throw httpError('Barang transaksi sudah tidak ditemukan', 409);
+    const previousStock = Number(medicine.stock);
+    const nextStock = previousStock + amount;
+    if (!Number.isSafeInteger(previousStock) || !Number.isSafeInteger(nextStock)) throw httpError('Stok hasil pembatalan melebihi batas aman', 409);
+    db.prepare('UPDATE medicines SET stock=stock+?,revision=revision+1,updated_at=? WHERE id=?').run(amount, cancelledAt, item.medicine_id);
+    const historyId = randomUUID();
+    db.prepare(`INSERT INTO stock_history
+      (id,medicine_id,medicine_code,medicine_name,type,amount,prev_stock,new_stock,date,note,user_name,item_type,input_unit_id,input_unit,input_qty,input_multiplier,operation_id,transaction_id,actor_user_id,reversal_of)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
+        historyId, item.medicine_id, item.medicine_code, item.medicine_name, 'masuk', amount, previousStock, nextStock, cancelledAt,
+        `Pembatalan transaksi ${existing.trx_no}`, actor.name, medicine.item_type ?? 'obat', null, null,
+        amount, 1, operationId, id, actor.id, item.source_history_id ?? null,
+      );
+    const history = db.prepare('SELECT * FROM stock_history WHERE id=?').get(historyId) as Record<string, unknown>;
+    const historyResponse = toTS(history); historyResponse.user = historyResponse.userName; delete historyResponse.userName;
+    movements.push({ medicineId: item.medicine_id, amount, prevStock: previousStock, newStock: nextStock, revision: Number(medicine.revision ?? 1) + 1, stockHistoryId: historyId, stockHistory: historyResponse });
   }
-});
+  if (existing.customer_id) db.prepare('UPDATE customers SET total_transactions=MAX(0,total_transactions-1), total_spent=MAX(0,total_spent-?) WHERE id=?').run(Number(existing.total_amount ?? 0), existing.customer_id);
+  if (existing.is_prescription && existing.doctor_id) db.prepare('UPDATE doctors SET total_prescriptions=MAX(0,total_prescriptions-1) WHERE id=?').run(existing.doctor_id);
+  return { ...(fetchTransactionWithItems(id) ?? {}), alreadyCancelled: false, movements };
+}));
 
 app.get('/api/transactions/:id/items', (req, res) => {
   try {
@@ -2410,8 +3176,8 @@ app.get('/api/transactions/:id/items', (req, res) => {
 // ---------------------------------------------------------------------------
 // Reset (seed/restore)
 // ---------------------------------------------------------------------------
-app.post('/api/reset', (req, res) => {
-  const { settings, users, medicines, customers, doctors, transactions, stockHistory, cashFlows, medicineCustomerPrices } = req.body as {
+app.post('/api/reset', async (req, res) => {
+  const { settings, medicines, customers, doctors, transactions, stockHistory, cashFlows, medicineCustomerPrices } = req.body as {
     settings: Record<string, unknown>;
     users: Record<string, unknown>[];
     medicines: Record<string, unknown>[];
@@ -2423,8 +3189,12 @@ app.post('/api/reset', (req, res) => {
     medicineCustomerPrices?: Record<string, unknown>[];
   };
 
+  if (![medicines, customers, doctors, transactions, stockHistory, cashFlows].every(Array.isArray)) {
+    return fail(res, 400, 'Payload impor tidak lengkap atau bukan array');
+  }
+
   try {
-    const runReset = db.transaction(() => {
+    const runImport = () => {
       // Delete in reverse FK order
       db.prepare('DELETE FROM transaction_items').run();
       db.prepare('DELETE FROM stock_history').run();
@@ -2437,7 +3207,6 @@ app.post('/api/reset', (req, res) => {
       db.prepare('DELETE FROM medicines').run();
       db.prepare('DELETE FROM doctors').run();
       db.prepare('DELETE FROM customers').run();
-      db.prepare('DELETE FROM users').run();
       db.prepare('DELETE FROM settings').run();
 
       // Insert in forward FK order
@@ -2446,13 +3215,6 @@ app.post('/api/reset', (req, res) => {
         const settingsRow = { ...toSQL(settings), id: 1 };
         const sCols = Object.keys(settingsRow);
         db.prepare(`INSERT INTO settings (${sCols.join(', ')}) VALUES (${sCols.map(c => '@' + c).join(', ')})`).run(settingsRow);
-      }
-
-      // 2. users
-      for (const u of users) {
-        const row = toSQL(u);
-        const cols = Object.keys(row);
-        db.prepare(`INSERT INTO users (${cols.join(', ')}) VALUES (${cols.map(c => '@' + c).join(', ')})`).run(row);
       }
 
       // 3. medicines
@@ -2536,13 +3298,21 @@ app.post('/api/reset', (req, res) => {
         const cols = Object.keys(row);
         db.prepare(`INSERT INTO cash_flows (${cols.join(', ')}) VALUES (${cols.map(c => '@' + c).join(', ')})`).run(row);
       }
-    });
+    };
 
-    runReset();
-    res.json({ success: true });
+    await executeOperation(req, res, 'legacy_import', () => {
+      const existing = db.prepare(`SELECT
+        (SELECT COUNT(*) FROM settings) + (SELECT COUNT(*) FROM medicines) +
+        (SELECT COUNT(*) FROM customers) + (SELECT COUNT(*) FROM doctors) +
+        (SELECT COUNT(*) FROM transactions) + (SELECT COUNT(*) FROM stock_history) +
+        (SELECT COUNT(*) FROM cash_flows) AS count`).get() as { count: number };
+      if (existing.count > 0) throw httpError('Impor hanya diizinkan pada database kosong; data operasional yang ada tidak dapat ditimpa', 409, 'IMPORT_REQUIRES_EMPTY_DATABASE');
+      runImport();
+      return { imported: { medicines: medicines.length, customers: customers.length, doctors: doctors.length, transactions: transactions.length, stockHistory: stockHistory.length, cashFlows: cashFlows.length } };
+    });
   } catch (err: any) {
     console.error(err);
-    res.status(500).json({ success: false, error: String(err?.message ?? err) });
+    fail(res, Number(err?.statusCode) || 500, String(err?.message ?? err), err?.code);
   }
 });
 

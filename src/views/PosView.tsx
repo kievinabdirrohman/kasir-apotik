@@ -4,6 +4,8 @@ import { Medicine, TransactionItem, Customer, Doctor, MedicineCategory, Transact
 import { formatRupiah, getExpiredStatus, formatDateTime, formatStockDisplay as formatStockDisplayUtil } from '../utils/formatters';
 import { getMedicineUnits, getPrimaryUnit, hasMedicinePriceSourceConflict, transactionItemBaseQuantity, transactionItemDisplayLabel } from '../utils/unitConversion';
 import { buildCustomerSearchIndex, customerDisplayLabel, searchCustomerIndex, type CustomerSearchIndex } from '../utils/customerSearch';
+import { buildMedicineLookup, buildMedicineSearchIndex, searchMedicineCatalog } from '../utils/medicineSearch';
+import { getMedicineDetails } from '../services/api';
 import { InlineNotice } from '../components/InlineNotice';
 import {
   ShoppingCart,
@@ -36,6 +38,7 @@ import {
   Zap,
   ChevronLeft,
   ChevronRight,
+  RefreshCw,
 } from 'lucide-react';
 
 export interface ScanAlert {
@@ -299,6 +302,9 @@ export const PosView: React.FC = () => {
     return (med.isPpnIncluded ?? true) && (med.ppnRate ?? 11) > 0;
   };
 
+  const medicineLookup = useMemo(() => buildMedicineLookup(medicines), [medicines]);
+  const catalogSearchIndex = useMemo(() => buildMedicineSearchIndex(medicines), [medicines]);
+
   // Helper to format stock display with proper unit and base pcs conversion
   const formatStockDisplay = (med: Medicine): string => {
     return formatStockDisplayUtil(med.stock, med.unit, med.unitMultiplier, med.units);
@@ -306,6 +312,18 @@ export const PosView: React.FC = () => {
 
   // Transaction Form State
   const [cart, setCart] = useState<TransactionItem[]>([]);
+  const cartRef = useRef(cart);
+  const updateCart = (update: React.SetStateAction<TransactionItem[]>) => {
+    const next = typeof update === 'function' ? update(cartRef.current) : update;
+    cartRef.current = next;
+    setCart(next);
+    return next;
+  };
+  const [catalogPage, setCatalogPage] = useState(0);
+  const [checkoutSubmitting, setCheckoutSubmitting] = useState(false);
+  const [checkoutUnknown, setCheckoutUnknown] = useState(false);
+  const checkoutLockRef = useRef(false);
+  const checkoutPayloadRef = useRef<Parameters<typeof createTransaction>[0] | null>(null);
   const [selectedCustomerId, setSelectedCustomerId] = useState<string>('');
   const [customerAutoSelected, setCustomerAutoSelected] = useState(false);
   const customerIndex = useMemo(() => buildCustomerSearchIndex(customers), [customers]);
@@ -333,6 +351,12 @@ export const PosView: React.FC = () => {
   // Barcode Scanner & Scan Alerts State
   const [barcodeInput, setBarcodeInput] = useState('');
   const barcodeInputRef = useRef<HTMLInputElement>(null);
+  const medicineDetailsRef = useRef(new Map<string, Medicine>());
+  const medicineDetailsRequestsRef = useRef(new Map<string, Promise<Medicine>>());
+  const scanQueueRef = useRef<string[]>([]);
+  const scanQueueBusyRef = useRef(false);
+  const processScannedCodeRef = useRef<(code: string) => Promise<void>>(async () => {});
+  const drainScanQueueRef = useRef<() => void>(() => {});
   const [scanAlert, setScanAlert] = useState<ScanAlert | null>(null);
   const [taxAlert, setTaxAlert] = useState<TaxAlert | null>(null);
   const [recentScanToast, setRecentScanToast] = useState<string | null>(null);
@@ -347,6 +371,10 @@ export const PosView: React.FC = () => {
   // Price Picker State (for customer-specific pricing)
   const [pricePickerOpen, setPricePickerOpen] = useState(false);
   const [pricePickerMedicine, setPricePickerMedicine] = useState<Medicine | null>(null);
+  const pricePickerOpenRef = useRef(false);
+  const queuedScanCodesRef = useRef<string[]>([]);
+  const pendingScannedMedicineRef = useRef<string | null>(null);
+  const scanHandlerRef = useRef<(code: string) => void>(() => undefined);
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -380,44 +408,20 @@ export const PosView: React.FC = () => {
 
   // Barcode Scan Handler (Auto-Add to Cart + Validation Popup Alerts)
   const handleScanBarcode = (rawCode: string) => {
+    if (checkoutUnknown) return;
     const code = rawCode.trim();
     if (!code) return;
 
-    // Search medicine by code, id, or exact name
-    const med = medicines.find(
-      m => m.isActive && (
-        m.code.toLowerCase() === code.toLowerCase() ||
-        m.id.toLowerCase() === code.toLowerCase() ||
-        m.name.toLowerCase() === code.toLowerCase()
-      )
-    );
-
-    if (!med) {
-      setScanAlert({
-        type: 'not_found',
-        barcode: code,
-        message: `Sediaan obat dengan kode / barcode "${code}" tidak ditemukan dalam database apotek.`,
-      });
+    if (pricePickerOpenRef.current) {
+      queuedScanCodesRef.current.push(code);
       setBarcodeInput('');
       return;
     }
-
-    const added = addToCart(med);
     setBarcodeInput('');
-
-    if (added) {
-      // Toast feedback
-      setRecentScanToast(`✓ ${med.name} (${med.code}) berhasil masuk keranjang!`);
-      setTimeout(() => {
-        setRecentScanToast(null);
-      }, 2500);
-    }
-
-    // Auto-refocus scanner input for continuous barcode scanning
-    if (barcodeInputRef.current) {
-      barcodeInputRef.current.focus();
-    }
+    scanQueueRef.current.push(code);
+    drainScanQueueRef.current();
   };
+  scanHandlerRef.current = handleScanBarcode;
 
   // Cart Functions
   const cartLineKey = (item: Pick<TransactionItem, 'medicineId' | 'unitId' | 'customerId' | 'priceSource' | 'customPriceId'>): string =>
@@ -449,9 +453,10 @@ export const PosView: React.FC = () => {
       ? customPrice?.bhpAmount
       : unit.id === primaryUnit.id ? med.bhpAmount : unit.bhpAmount;
     const priceSource = customerId ? 'customer' : 'normal';
-    if (hasMedicinePriceSourceConflict(cart, { medicineId: med.id, unitId: unit.id, priceSource, pricingMode, customPriceId: customPrice?.id })) {
+    const currentCart = cartRef.current;
+    if (hasMedicinePriceSourceConflict(currentCart, { medicineId: med.id, unitId: unit.id, priceSource, pricingMode, customPriceId: customPrice?.id })) {
       setPosNotice(`Harga umum dan harga customer untuk kategori harga yang sama pada "${med.name}" (${med.code}) tidak boleh digabung. Hapus baris tersebut atau pilih sumber harga yang sama.`);
-      setPricePickerOpen(false);
+      closePricePicker();
       return false;
     }
     const packageQuantity = pricingMode === 'custom' ? Math.max(1, Number(customPrice?.quantity) || 1) : 1;
@@ -482,42 +487,54 @@ export const PosView: React.FC = () => {
       bhpAmount: selection.bhpAmount ?? profileBhp ?? 0,
     } satisfies TransactionItem;
 
-    setCart(prev => {
-      const existing = prev.find(item => cartLineKey(item) === cartLineKey(line));
-      const nextQty = existing ? existing.qty + 1 : 1;
-      const otherLinesBaseQty = prev
-        .filter(item => item.medicineId === med.id && cartLineKey(item) !== cartLineKey(line))
-        .reduce((sum, item) => sum + transactionItemBaseQuantity(item), 0);
-      const requestedBaseQty = otherLinesBaseQty + transactionItemBaseQuantity({ ...line, qty: nextQty });
-      if (requestedBaseQty > med.stock) {
-        setScanAlert({ type: 'stock_exceeded', barcode: med.code, medicine: med, message: `Stok ${med.name} tidak mencukupi untuk ${transactionItemDisplayLabel({ ...line, qty: nextQty })} dan baris item yang sama (${requestedBaseQty} pcs dasar).` });
-        return prev;
-      }
-      if (existing) return prev.map(item => cartLineKey(item) === cartLineKey(line) ? { ...item, qty: nextQty, subtotal: nextQty * price } : item);
-      return [...prev, line];
-    });
+    const existing = currentCart.find(item => cartLineKey(item) === cartLineKey(line));
+    const nextQty = existing ? existing.qty + 1 : 1;
+    const otherLinesBaseQty = currentCart
+      .filter(item => item.medicineId === med.id && cartLineKey(item) !== cartLineKey(line))
+      .reduce((sum, item) => sum + transactionItemBaseQuantity(item), 0);
+    const requestedBaseQty = otherLinesBaseQty + transactionItemBaseQuantity({ ...line, qty: nextQty });
+    if (requestedBaseQty > med.stock) {
+      setScanAlert({ type: 'stock_exceeded', barcode: med.code, medicine: med, message: `Stok ${med.name} tidak mencukupi untuk ${transactionItemDisplayLabel({ ...line, qty: nextQty })} dan baris item yang sama (${requestedBaseQty} pcs dasar).` });
+      return false;
+    }
+    if (existing) updateCart(currentCart.map(item => cartLineKey(item) === cartLineKey(line) ? { ...item, qty: nextQty, subtotal: nextQty * price } : item));
+    else updateCart([...currentCart, line]);
     return true;
   };
 
   const processAddToCart = (med: Medicine) => {
     const unit = getPrimaryUnit(med);
-    addPricedLineToCart(med, { unit, price: med.price, pricingMode: 'normal', marginPct: med.marginPct, bhpAmount: med.bhpAmount });
+    return addPricedLineToCart(med, { unit, price: med.price, pricingMode: 'normal', marginPct: med.marginPct, bhpAmount: med.bhpAmount });
   };
 
   const openPricePicker = (med: Medicine) => {
     setPosNotice(null);
+    pricePickerOpenRef.current = true;
     setPricePickerMedicine(med);
     setPricePickerOpen(true);
   };
+
+  const closePricePicker = () => {
+    pricePickerOpenRef.current = false;
+    setPricePickerOpen(false);
+    setTimeout(() => barcodeInputRef.current?.focus(), 0);
+  };
+
+  useEffect(() => {
+    if (pricePickerOpen || pricePickerOpenRef.current || queuedScanCodesRef.current.length === 0) return;
+    scanQueueRef.current.push(...queuedScanCodesRef.current.splice(0));
+    drainScanQueueRef.current();
+  }, [pricePickerOpen]);
 
   const handlePricePickerSelect = (selection: PriceSelection) => {
     if (!pricePickerMedicine) return;
     const { customerId } = selection;
     if (customerId) {
-      const conflictingCustomer = cart.find(item => item.priceSource === 'customer' && item.customerId && item.customerId !== customerId);
+      const conflictingCustomer = cartRef.current.find(item => item.priceSource === 'customer' && item.customerId && item.customerId !== customerId);
       if (conflictingCustomer) {
         setPosNotice('Satu transaksi hanya dapat memakai satu customer untuk harga khusus.');
-        setPricePickerOpen(false);
+        pendingScannedMedicineRef.current = null;
+        closePricePicker();
         return;
       }
     }
@@ -526,35 +543,49 @@ export const PosView: React.FC = () => {
     const isPpn = isMedicinePpn(med);
     if (med.stock <= 0) {
       setScanAlert({ type: 'out_of_stock', barcode: med.code, medicine: med, message: `Sediaan obat "${med.name}" (${med.code}) saat ini TIDAK TERSEDIA (Stok Habis).` });
-      setPricePickerOpen(false);
+      pendingScannedMedicineRef.current = null;
+      closePricePicker();
       return;
     }
     if (getExpiredStatus(med.expiredDate).isExpired) {
       setScanAlert({ type: 'expired', barcode: med.code, medicine: med, message: `Sediaan obat "${med.name}" (${med.code}) telah KADALUWARSA!` });
-      setPricePickerOpen(false);
+      pendingScannedMedicineRef.current = null;
+      closePricePicker();
       return;
     }
-    if (cart.length > 0 && cart[0].isPpn !== isPpn) {
+    if (cartRef.current.length > 0 && cartRef.current[0].isPpn !== isPpn) {
       setTaxAlert({ title: 'PENGGABUNGAN TRANSAKSI DILARANG', medicine: med, message: 'Obat PPN dan Non-PPN tidak boleh digabung!' });
-      setPricePickerOpen(false);
+      pendingScannedMedicineRef.current = null;
+      closePricePicker();
       return;
     }
-    if (cart.length === 0) {
+    if (cartRef.current.length === 0) {
       setTaxType(isPpn ? 'PPN' : 'NON_PPN');
       setTaxStatusFilter(isPpn ? 'ppn' : 'non_ppn');
     }
-    if (!addPricedLineToCart(med, selection)) return;
+    if (!addPricedLineToCart(med, selection)) {
+      pendingScannedMedicineRef.current = null;
+      closePricePicker();
+      return;
+    }
+    if (pendingScannedMedicineRef.current === med.id) {
+      pendingScannedMedicineRef.current = null;
+      setRecentScanToast(`✓ ${med.name} (${med.code}) berhasil masuk keranjang!`);
+      setTimeout(() => setRecentScanToast(null), 2500);
+    }
     if (customerId) {
       setSelectedCustomerId(customerId);
       setCustomerAutoSelected(true);
-    } else if (customerAutoSelected && !cart.some(item => item.priceSource === 'customer' && item.customerId)) {
+    } else if (customerAutoSelected && !cartRef.current.some(item => item.priceSource === 'customer' && item.customerId)) {
       setSelectedCustomerId('');
       setCustomerAutoSelected(false);
     }
-    setPricePickerOpen(false);
+    closePricePicker();
   };
 
-  const addToCart = (med: Medicine): boolean => {
+  type AddToCartResult = 'added' | 'price_selection_required' | 'rejected';
+  const addToCart = (med: Medicine): AddToCartResult => {
+    if (checkoutUnknown) return 'rejected';
     if (med.stock <= 0) {
       setScanAlert({
         type: 'out_of_stock',
@@ -562,7 +593,7 @@ export const PosView: React.FC = () => {
         medicine: med,
         message: `Sediaan obat "${med.name}" (${med.code}) saat ini TIDAK TERSEDIA (Stok Habis: ${formatStockDisplay(med)}). Barang tidak dapat dimasukkan ke keranjang.`,
       });
-      return false;
+      return 'rejected';
     }
 
     const expStatus = getExpiredStatus(med.expiredDate);
@@ -573,21 +604,22 @@ export const PosView: React.FC = () => {
         medicine: med,
         message: `Sediaan obat "${med.name}" (${med.code}) telah KADALUWARSA pada tanggal ${med.expiredDate}. Sediaan kadaluwarsa dilarang dijual!`,
       });
-      return false;
+      return 'rejected';
     }
 
     // STRICT PERPAJAKAN SEPARATION: Obat PPN 11% & Non-PPN tidak boleh digabung dalam 1 transaksi
     const isPpn = isMedicinePpn(med);
 
-    if (cart.length > 0) {
-      const cartIsPpn = cart[0].isPpn !== false;
+    const currentCart = cartRef.current;
+    if (currentCart.length > 0) {
+      const cartIsPpn = currentCart[0].isPpn !== false;
       if (cartIsPpn !== isPpn) {
         setTaxAlert({
           title: 'PENGGABUNGAN TRANSAKSI DILARANG',
           medicine: med,
           message: `Transaksi Obat PPN 11% dan Non-PPN TIDAK BOLEH DIGABUNG DALAM 1 TRANSAKSI!\n\nKeranjang saat ini terisi: ${cartIsPpn ? 'Obat PPN 11%' : 'Obat Non-PPN'}\nObat yang dipilih: "${med.name}" (${isPpn ? 'Obat PPN 11%' : 'Obat Non-PPN'}).\n\nSilakan selesaikan transaksi saat ini terlebih dahulu atau kosongkan keranjang sebelum memproses barang perpajakan berbeda.`,
         });
-        return false;
+        return 'rejected';
       }
 
       // Also verify against active taxType (only meaningful when cart is non-empty)
@@ -597,7 +629,7 @@ export const PosView: React.FC = () => {
           medicine: med,
           message: `Transaksi saat ini ditetapkan sebagai Transaksi PPN 11%. Sediaan Obat Non-PPN ("${med.name}") tidak dapat dimasukkan ke Transaksi PPN.`,
         });
-        return false;
+        return 'rejected';
       }
       if (taxType === 'NON_PPN' && isPpn) {
         setTaxAlert({
@@ -605,7 +637,7 @@ export const PosView: React.FC = () => {
           medicine: med,
           message: `Transaksi saat ini ditetapkan sebagai Transaksi Non-PPN. Sediaan Obat PPN 11% ("${med.name}") tidak dapat dimasukkan ke Transaksi Non-PPN.`,
         });
-        return false;
+        return 'rejected';
       }
     } else {
       // Empty cart: auto set transaction tax type and filter to match the added item
@@ -623,15 +655,64 @@ export const PosView: React.FC = () => {
     const hasCustomPrices = (med.customPrices || []).some(price => price.isActive !== false && Number(price.totalPrice) > 0);
     if (hasUnitPrices || hasCustomPrices || getNormalCustomerPrices(med).length > 0) {
       openPricePicker(med);
-      return true;
+      return 'price_selection_required';
     }
 
-    processAddToCart(med);
-    return true;
+    return processAddToCart(med) ? 'added' : 'rejected';
   };
+
+  const processScannedCode = async (code: string) => {
+    const catalogMedicine = medicineLookup.get(code.toLocaleLowerCase());
+    if (!catalogMedicine) {
+      setScanAlert({ type: 'not_found', barcode: code, message: `Sediaan obat dengan kode / barcode "${code}" tidak ditemukan dalam database apotek.` });
+      return;
+    }
+    let details = medicineDetailsRef.current.get(catalogMedicine.id);
+    if (!details) {
+      let request = medicineDetailsRequestsRef.current.get(catalogMedicine.id);
+      if (!request) {
+        request = getMedicineDetails(catalogMedicine.id).then(value => {
+          medicineDetailsRef.current.set(value.id, value);
+          return value;
+        }).finally(() => medicineDetailsRequestsRef.current.delete(catalogMedicine.id));
+        medicineDetailsRequestsRef.current.set(catalogMedicine.id, request);
+      }
+      try { details = await request; }
+      catch (error) {
+        setPosNotice(`Gagal memuat harga dan satuan untuk ${catalogMedicine.name}. Pindai ulang barang ini. ${error instanceof Error ? error.message : String(error)}`);
+        return;
+      }
+    }
+    const current = medicines.find(medicine => medicine.id === catalogMedicine.id);
+    const medicine = { ...details, stock: current?.stock ?? details.stock, revision: current?.revision ?? details.revision };
+    const added = addToCart(medicine);
+    if (added === 'added') {
+      setRecentScanToast(`✓ ${medicine.name} (${medicine.code}) berhasil masuk keranjang!`);
+      setTimeout(() => setRecentScanToast(null), 2500);
+    } else if (added === 'price_selection_required') {
+      pendingScannedMedicineRef.current = medicine.id;
+    }
+    barcodeInputRef.current?.focus();
+  };
+  processScannedCodeRef.current = processScannedCode;
+
+  const drainScanQueue = async () => {
+    if (scanQueueBusyRef.current || pricePickerOpenRef.current || checkoutUnknown) return;
+    scanQueueBusyRef.current = true;
+    try {
+      while (scanQueueRef.current.length > 0 && !pricePickerOpenRef.current && !checkoutUnknown) {
+        const code = scanQueueRef.current.shift();
+        if (code) await processScannedCodeRef.current(code);
+      }
+    } finally {
+      scanQueueBusyRef.current = false;
+    }
+  };
+  drainScanQueueRef.current = () => { void drainScanQueue(); };
 
   // Safe tax type and filter switches
   const handleSwitchTaxType = (targetType: 'PPN' | 'NON_PPN') => {
+    setCatalogPage(0);
     if (cart.length > 0) {
       const cartIsPpn = cart[0].isPpn !== false;
       const currentCartType = cartIsPpn ? 'PPN' : 'NON_PPN';
@@ -648,6 +729,7 @@ export const PosView: React.FC = () => {
   };
 
   const handleSwitchTaxFilter = (targetFilter: 'all' | 'ppn' | 'non_ppn') => {
+    setCatalogPage(0);
     if (cart.length > 0) {
       const cartIsPpn = cart[0].isPpn !== false;
       const currentCartFilter = cartIsPpn ? 'ppn' : 'non_ppn';
@@ -689,7 +771,7 @@ export const PosView: React.FC = () => {
       });
       return;
     }
-    setCart(prev => prev.map(item => cartLineKey(item) === lineId ? { ...item, qty: newQty, subtotal: newQty * item.price } : item));
+    updateCart(prev => prev.map(item => cartLineKey(item) === lineId ? { ...item, qty: newQty, subtotal: newQty * item.price } : item));
   };
 
   // Input qty is in total pcs (e.g. 12 for 1 Lusin) — convert to whole units internally
@@ -718,15 +800,15 @@ export const PosView: React.FC = () => {
       });
       return;
     }
-    setCart(prev => prev.map(item => cartLineKey(item) === lineId ? { ...item, qty: targetQty, subtotal: targetQty * item.price } : item));
+    updateCart(prev => prev.map(item => cartLineKey(item) === lineId ? { ...item, qty: targetQty, subtotal: targetQty * item.price } : item));
   };
 
   const removeFromCart = (lineId: string) => {
-    setCart(prev => prev.filter(item => cartLineKey(item) !== lineId));
+    updateCart(prev => prev.filter(item => cartLineKey(item) !== lineId));
   };
 
   const clearCart = () => {
-    setCart([]);
+    updateCart([]);
     setPaymentAmount(0);
     setSelectedCustomerId('');
     setCustomerAutoSelected(false);
@@ -794,9 +876,41 @@ export const PosView: React.FC = () => {
   const shortageAmount = Math.max(0, totalAmount - paymentAmount);
   const isPaymentInsufficient = totalAmount > 0 && paymentAmount < totalAmount;
 
+  const submitCheckoutPayload = async (payload: Parameters<typeof createTransaction>[0]) => {
+    if (checkoutLockRef.current) return;
+    checkoutLockRef.current = true;
+    setCheckoutSubmitting(true);
+    try {
+      const created = await createTransaction(payload);
+      checkoutPayloadRef.current = null;
+      setCheckoutUnknown(false);
+      setLastTransaction(created);
+      setIsReceiptModalOpen(true);
+      updateCart([]);
+      setSelectedCustomerId('');
+      setCustomerAutoSelected(false);
+      setSelectedDoctorId('');
+      setIsPrescription(false);
+      setPrescriptionNote('');
+      setUseCustomPrescriptionSettings(false);
+      setPaymentAmount(0);
+      setTaxStatusFilter('all');
+    } catch (error) {
+      const status = Number((error as { status?: number } | null)?.status ?? 0);
+      const outcomeUnknown = status === 0 || status >= 500;
+      setCheckoutUnknown(outcomeUnknown);
+      if (!outcomeUnknown) checkoutPayloadRef.current = null;
+      setPosNotice(error instanceof Error ? error.message : 'Transaksi gagal disimpan. Keranjang tetap tersimpan.');
+    } finally {
+      checkoutLockRef.current = false;
+      setCheckoutSubmitting(false);
+    }
+  };
+
   // Submit POS Transaction
   const handleCheckout = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (checkoutLockRef.current) return;
     setPosNotice(null);
 
     if (cart.length === 0) {
@@ -820,38 +934,23 @@ export const PosView: React.FC = () => {
       return;
     }
 
-    // Submit via Context
-    const created = await createTransaction({
-      items: cart,
-      customerId: selectedCustomerId || undefined,
-      doctorId: isPrescription ? selectedDoctorId || undefined : undefined,
-      paymentMethod,
-      paymentAmount: Number(paymentAmount),
-      isPrescription,
-      prescriptionMarkupRate: isPrescription ? effectiveMarkupRate : undefined,
-      prescriptionRacikanFee: isPrescription ? effectiveRacikanFee : undefined,
-      overrideTotalAmount: calculatedTotalAmount,
-      prescriptionFormulaNote: isPrescription ? prescriptionFormulaNote : undefined,
-      prescriptionNote: isPrescription && prescriptionNote.trim() ? prescriptionNote.trim() : undefined,
-      taxType,
-      ppnRate: taxType === 'PPN' ? ppnRate : 0,
-      isPpnIncluded: taxType === 'PPN' ? isPpnIncluded : false,
-    });
-
-    // Open Receipt Modal directly (1 popup instead of 2)
-    setLastTransaction(created);
-    setIsReceiptModalOpen(true);
-
-    // Reset POS form
-    setCart([]);
-    setSelectedCustomerId('');
-    setCustomerAutoSelected(false);
-    setSelectedDoctorId('');
-    setIsPrescription(false);
-    setPrescriptionNote('');
-    setUseCustomPrescriptionSettings(false);
-    setPaymentAmount(0);
-    setTaxStatusFilter('all');
+    checkoutPayloadRef.current = {
+        items: cart,
+        customerId: selectedCustomerId || undefined,
+        doctorId: isPrescription ? selectedDoctorId || undefined : undefined,
+        paymentMethod,
+        paymentAmount: Number(paymentAmount),
+        isPrescription,
+        prescriptionMarkupRate: isPrescription ? effectiveMarkupRate : undefined,
+        prescriptionRacikanFee: isPrescription ? effectiveRacikanFee : undefined,
+        overrideTotalAmount: calculatedTotalAmount,
+        prescriptionFormulaNote: isPrescription ? prescriptionFormulaNote : undefined,
+        prescriptionNote: isPrescription && prescriptionNote.trim() ? prescriptionNote.trim() : undefined,
+        taxType,
+        ppnRate: taxType === 'PPN' ? ppnRate : 0,
+        isPpnIncluded: taxType === 'PPN' ? isPpnIncluded : false,
+    };
+    await submitCheckoutPayload(checkoutPayloadRef.current);
   };
 
   // Quick Customer Registration
@@ -874,23 +973,37 @@ export const PosView: React.FC = () => {
   };
 
   // Filter Medicines for catalog selection
-  const filteredMedicines = medicines.filter(m => {
-    if (!m.isActive) return false;
-    const matchesSearch =
-      m.name.toLowerCase().includes(searchTerm.toLowerCase()) ||
-      m.code.toLowerCase().includes(searchTerm.toLowerCase()) ||
-      (m.location && m.location.toLowerCase().includes(searchTerm.toLowerCase()));
+  const filteredMedicines = useMemo(
+    () => searchMedicineCatalog(catalogSearchIndex, searchTerm, categoryFilter, taxStatusFilter),
+    [catalogSearchIndex, searchTerm, categoryFilter, taxStatusFilter],
+  );
+  const catalogPageSize = 30;
+  const catalogPageCount = Math.max(1, Math.ceil(filteredMedicines.length / catalogPageSize));
+  const visibleMedicines = filteredMedicines.slice(catalogPage * catalogPageSize, (catalogPage + 1) * catalogPageSize);
 
-    const matchesCategory = categoryFilter === 'all' || m.category === categoryFilter;
-
-    const isPpn = isMedicinePpn(m);
-    const matchesTax = taxStatusFilter === 'all' ? true : (taxStatusFilter === 'ppn' ? isPpn : !isPpn);
-
-    return matchesSearch && matchesCategory && matchesTax;
-  });
+  useEffect(() => {
+    if (catalogPage >= catalogPageCount) setCatalogPage(Math.max(0, catalogPageCount - 1));
+  }, [catalogPage, catalogPageCount]);
 
   return (
     <div className="space-y-4 pb-8">
+      {checkoutUnknown && (
+        <div className="fixed inset-0 z-[100] flex items-center justify-center bg-slate-950/70 p-4" role="dialog" aria-modal="true" aria-labelledby="checkout-unknown-title">
+          <div className="w-full max-w-md space-y-4 rounded-2xl bg-white p-6 shadow-2xl">
+            <h3 id="checkout-unknown-title" className="text-base font-extrabold text-slate-900">Status transaksi belum diketahui</h3>
+            <p className="text-sm text-slate-600">Koneksi terputus sebelum aplikasi menerima hasil. Keranjang dikunci sementara; periksa atau ulangi operasi yang sama dengan ID yang sama.</p>
+            <button
+              type="button"
+              disabled={checkoutSubmitting || !checkoutPayloadRef.current}
+              onClick={() => checkoutPayloadRef.current && void submitCheckoutPayload(checkoutPayloadRef.current)}
+              className="flex w-full items-center justify-center gap-2 rounded-xl bg-emerald-600 px-4 py-3 text-sm font-bold text-white disabled:opacity-60"
+            >
+              {checkoutSubmitting && <RefreshCw className="h-4 w-4 animate-spin" />}
+              Periksa status dan lanjutkan
+            </button>
+          </div>
+        </div>
+      )}
       {/* Header */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
         <div>
@@ -1020,12 +1133,13 @@ export const PosView: React.FC = () => {
                 type="text"
                 placeholder="Cari cepat kode, nama obat, barcode (Tekan Enter untuk scan)..."
                 value={searchTerm}
-                onChange={e => setSearchTerm(e.target.value)}
+                onChange={e => { setSearchTerm(e.target.value); setCatalogPage(0); }}
                 onKeyDown={e => {
                   if (e.key === 'Enter' && searchTerm.trim()) {
                     e.preventDefault();
                     handleScanBarcode(searchTerm.trim());
                     setSearchTerm('');
+                    setCatalogPage(0);
                   }
                 }}
                 className="w-full pl-9 pr-3 py-2 rounded-xl bg-slate-50 border border-slate-200 text-xs focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500 font-medium"
@@ -1049,7 +1163,7 @@ export const PosView: React.FC = () => {
               >
                 <button
                   type="button"
-                  onClick={() => setCategoryFilter('all')}
+                  onClick={() => { setCategoryFilter('all'); setCatalogPage(0); }}
                   className={`px-3 py-1.5 rounded-lg font-bold shrink-0 transition-colors ${
                     categoryFilter === 'all'
                       ? 'bg-emerald-600 text-white shadow-xs'
@@ -1062,7 +1176,7 @@ export const PosView: React.FC = () => {
                   <button
                     type="button"
                     key={cat}
-                    onClick={() => setCategoryFilter(cat)}
+                    onClick={() => { setCategoryFilter(cat); setCatalogPage(0); }}
                     className={`px-3 py-1.5 rounded-lg font-medium shrink-0 transition-colors ${
                       categoryFilter === cat
                         ? 'bg-emerald-600 text-white shadow-xs font-bold'
@@ -1138,7 +1252,7 @@ export const PosView: React.FC = () => {
               </div>
             ) : (
               <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
-                {filteredMedicines.map(med => {
+                {visibleMedicines.map(med => {
                   const isOutOfStock = med.stock <= 0;
                   const expStatus = getExpiredStatus(med.expiredDate);
                   const isPpn = isMedicinePpn(med);
@@ -1147,7 +1261,7 @@ export const PosView: React.FC = () => {
                     <button
                       key={med.id}
                       type="button"
-                      onClick={() => addToCart(med)}
+                      onClick={() => handleScanBarcode(med.code)}
                       disabled={isOutOfStock}
                       className={`text-left p-3 rounded-xl border transition-all flex flex-col justify-between group relative overflow-hidden ${
                         isOutOfStock
@@ -1209,6 +1323,16 @@ export const PosView: React.FC = () => {
               </div>
             )}
           </div>
+          {filteredMedicines.length > catalogPageSize && (
+            <div className="flex items-center justify-between px-1 text-xs text-slate-500">
+              <span>{catalogPage * catalogPageSize + 1}–{Math.min((catalogPage + 1) * catalogPageSize, filteredMedicines.length)} dari {filteredMedicines.length} barang</span>
+              <div className="flex items-center gap-2">
+                <button type="button" aria-label="Halaman katalog sebelumnya" disabled={catalogPage === 0} onClick={() => setCatalogPage(page => Math.max(0, page - 1))} className="rounded-md border px-2 py-1 disabled:opacity-40">Sebelumnya</button>
+                <span>{catalogPage + 1}/{catalogPageCount}</span>
+                <button type="button" aria-label="Halaman katalog berikutnya" disabled={catalogPage + 1 >= catalogPageCount} onClick={() => setCatalogPage(page => Math.min(catalogPageCount - 1, page + 1))} className="rounded-md border px-2 py-1 disabled:opacity-40">Berikutnya</button>
+              </div>
+            </div>
+          )}
         </div>
 
         {/* RIGHT 5 COLS: Shopping Cart & Checkout Form */}
@@ -1777,7 +1901,7 @@ export const PosView: React.FC = () => {
               {/* Submit Checkout Button */}
               <button
                 type="submit"
-                disabled={cart.length === 0}
+                disabled={cart.length === 0 || checkoutSubmitting}
                 className={`w-full py-3.5 rounded-xl font-bold text-xs shadow-md transition-all flex items-center justify-center gap-2 ${
                   cart.length === 0
                     ? 'bg-slate-200 text-slate-400 cursor-not-allowed'
@@ -1793,8 +1917,8 @@ export const PosView: React.FC = () => {
                   </>
                 ) : (
                   <>
-                    <CheckCircle className="w-4 h-4" />
-                    SIMPAN & PROSES TRANSAKSI
+                    {checkoutSubmitting ? <RefreshCw className="w-4 h-4 animate-spin" /> : <CheckCircle className="w-4 h-4" />}
+                    {checkoutSubmitting ? 'MENYIMPAN TRANSAKSI...' : 'SIMPAN & PROSES TRANSAKSI'}
                   </>
                 )}
               </button>
@@ -1893,7 +2017,7 @@ export const PosView: React.FC = () => {
                   <Tag className="w-4 h-4 text-indigo-600" />
                   Pilih Harga Jual
                 </h3>
-                <button type="button" onClick={() => setPricePickerOpen(false)} className="p-1 rounded-lg hover:bg-slate-100">
+                <button type="button" onClick={() => { pendingScannedMedicineRef.current = null; closePricePicker(); }} className="p-1 rounded-lg hover:bg-slate-100">
                   <X className="w-4 h-4 text-slate-400" />
                 </button>
               </div>

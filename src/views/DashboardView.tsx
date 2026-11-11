@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   ResponsiveContainer,
   AreaChart,
@@ -12,6 +12,7 @@ import {
   Legend,
 } from 'recharts';
 import { useApp } from '../context/AppContext';
+import { getDashboardSummary, type DashboardSummary } from '../services/api';
 import {
   formatRupiah,
   formatDateTime,
@@ -46,7 +47,6 @@ import {
   Activity,
   DollarSign,
 } from 'lucide-react';
-import { transactionItemBaseQuantity } from '../utils/unitConversion';
 
 function getPastDateString(daysAgo: number): string {
   const d = new Date();
@@ -144,7 +144,6 @@ export const DashboardView: React.FC = () => {
     medicines,
     customers,
     doctors,
-    transactions,
     setActiveTab,
     lowStockCount,
     expiredCount,
@@ -157,18 +156,29 @@ export const DashboardView: React.FC = () => {
 
   const [dashboardExpiryFilter, setDashboardExpiryFilter] = useState<'all' | 'expired' | '30' | '90' | '180'>('all');
   const [dashboardExpirySearch, setDashboardExpirySearch] = useState('');
+  const [dashboardSummary, setDashboardSummary] = useState<DashboardSummary | null>(null);
+  const [dashboardError, setDashboardError] = useState<string | null>(null);
 
   // Chart Timeframe State: 'today' (default), '7days', '30days'
   const [chartTimeframe, setChartTimeframe] = useState<'today' | '7days' | '30days'>('today');
 
   const todayStr = getWIBDateString();
+  useEffect(() => {
+    const from = new Date(`${todayStr}T00:00:00`);
+    from.setDate(from.getDate() - 29);
+    const fromDate = `${from.getFullYear()}-${String(from.getMonth() + 1).padStart(2, '0')}-${String(from.getDate()).padStart(2, '0')}`;
+    let active = true;
+    getDashboardSummary(fromDate).then(data => { if (active) { setDashboardSummary(data); setDashboardError(null); } })
+      .catch(error => { if (active) { setDashboardSummary(null); setDashboardError(error instanceof Error ? error.message : String(error)); } });
+    return () => { active = false; };
+  }, [todayStr]);
 
   // Calculations for Today
-  const todayTransactions = transactions.filter(
-    t => t.date.startsWith(todayStr) && t.status === 'Selesai'
-  );
-
-  const totalSalesToday = todayTransactions.reduce((sum, t) => sum + t.totalAmount, 0);
+  const todaySummary = dashboardSummary?.daily.find(row => row.day === todayStr);
+  const totalSalesToday = Number(todaySummary?.revenue ?? 0);
+  const dailySummary = new Map<string, DashboardSummary['daily'][number]>((dashboardSummary?.daily ?? []).map(row => [row.day, row]));
+  const hourlySummary = new Map<string, DashboardSummary['hourly'][number]>((dashboardSummary?.hourly ?? []).map(row => [row.hour, row]));
+  const todayTransactionCount = Number(todaySummary?.transactions_count ?? 0);
 
   // Chart Data Generation based on selected timeframe
   let chartData: { label: string; revenue: number; count: number }[] = [];
@@ -178,23 +188,11 @@ export const DashboardView: React.FC = () => {
     const hours = [7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22];
     chartData = hours.map(h => {
       const hourLabel = `${String(h).padStart(2, '0')}:00`;
-      const hourTrx = transactions.filter(t => {
-        if (t.status !== 'Selesai') return false;
-        if (!t.date.startsWith(todayStr)) return false;
-        const timePart = t.date.split(' ')[1];
-        if (timePart) {
-          const trxHour = parseInt(timePart.split(':')[0], 10);
-          return trxHour === h;
-        } else {
-          const d = new Date(t.date);
-          return d.getHours() === h;
-        }
-      });
-      const revenue = hourTrx.reduce((sum, t) => sum + t.totalAmount, 0);
+      const hourTrx = hourlySummary.get(String(h).padStart(2, '0'));
       return {
         label: hourLabel,
-        revenue,
-        count: hourTrx.length,
+        revenue: Number(hourTrx?.revenue ?? 0),
+        count: Number(hourTrx?.transactions_count ?? 0),
       };
     });
   } else if (chartTimeframe === '7days') {
@@ -202,12 +200,11 @@ export const DashboardView: React.FC = () => {
     const daysList = Array.from({ length: 7 }, (_, i) => 6 - i);
     chartData = daysList.map(daysAgo => {
       const dateStr = getPastDateString(daysAgo);
-      const dayTrx = transactions.filter(t => t.status === 'Selesai' && t.date.startsWith(dateStr));
-      const revenue = dayTrx.reduce((sum, t) => sum + t.totalAmount, 0);
+      const dayTrx = dailySummary.get(dateStr);
       return {
         label: formatShortDateLabel(dateStr),
-        revenue,
-        count: dayTrx.length,
+        revenue: Number(dayTrx?.revenue ?? 0),
+        count: Number(dayTrx?.transactions_count ?? 0),
       };
     });
   } else {
@@ -215,12 +212,11 @@ export const DashboardView: React.FC = () => {
     const daysList = Array.from({ length: 30 }, (_, i) => 29 - i);
     chartData = daysList.map(daysAgo => {
       const dateStr = getPastDateString(daysAgo);
-      const dayTrx = transactions.filter(t => t.status === 'Selesai' && t.date.startsWith(dateStr));
-      const revenue = dayTrx.reduce((sum, t) => sum + t.totalAmount, 0);
+      const dayTrx = dailySummary.get(dateStr);
       return {
         label: formatShortDateLabel(dateStr),
-        revenue,
-        count: dayTrx.length,
+        revenue: Number(dayTrx?.revenue ?? 0),
+        count: Number(dayTrx?.transactions_count ?? 0),
       };
     });
   }
@@ -245,53 +241,36 @@ export const DashboardView: React.FC = () => {
     const hours = [7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22];
     salesChartData = hours.map(h => {
       const hourLabel = `${String(h).padStart(2, '0')}:00`;
-      const hourTrx = transactions.filter(t => {
-        if (t.status !== 'Selesai') return false;
-        if (!t.date.startsWith(todayStr)) return false;
-        const timePart = t.date.split(' ')[1];
-        if (timePart) {
-          const trxHour = parseInt(timePart.split(':')[0], 10);
-          return trxHour === h;
-        } else {
-          const d = new Date(t.date);
-          return d.getHours() === h;
-        }
-      });
-      const itemsCount = hourTrx.reduce((sum, t) => sum + (t.items ? t.items.reduce((iSum, item) => iSum + transactionItemBaseQuantity(item), 0) : 0), 0);
-      const revenue = hourTrx.reduce((sum, t) => sum + t.totalAmount, 0);
+      const hourTrx = hourlySummary.get(String(h).padStart(2, '0'));
       return {
         label: hourLabel,
-        transactionsCount: hourTrx.length,
-        itemsCount,
-        revenue,
+        transactionsCount: Number(hourTrx?.transactions_count ?? 0),
+        itemsCount: Number(hourTrx?.items_count ?? 0),
+        revenue: Number(hourTrx?.revenue ?? 0),
       };
     });
   } else if (salesTimeframe === '7days') {
     const daysList = Array.from({ length: 7 }, (_, i) => 6 - i);
     salesChartData = daysList.map(daysAgo => {
       const dateStr = getPastDateString(daysAgo);
-      const dayTrx = transactions.filter(t => t.status === 'Selesai' && t.date.startsWith(dateStr));
-      const itemsCount = dayTrx.reduce((sum, t) => sum + (t.items ? t.items.reduce((iSum, item) => iSum + transactionItemBaseQuantity(item), 0) : 0), 0);
-      const revenue = dayTrx.reduce((sum, t) => sum + t.totalAmount, 0);
+      const dayTrx = dailySummary.get(dateStr);
       return {
         label: formatShortDateLabel(dateStr),
-        transactionsCount: dayTrx.length,
-        itemsCount,
-        revenue,
+        transactionsCount: Number(dayTrx?.transactions_count ?? 0),
+        itemsCount: Number(dayTrx?.items_count ?? 0),
+        revenue: Number(dayTrx?.revenue ?? 0),
       };
     });
   } else {
     const daysList = Array.from({ length: 30 }, (_, i) => 29 - i);
     salesChartData = daysList.map(daysAgo => {
       const dateStr = getPastDateString(daysAgo);
-      const dayTrx = transactions.filter(t => t.status === 'Selesai' && t.date.startsWith(dateStr));
-      const itemsCount = dayTrx.reduce((sum, t) => sum + (t.items ? t.items.reduce((iSum, item) => iSum + transactionItemBaseQuantity(item), 0) : 0), 0);
-      const revenue = dayTrx.reduce((sum, t) => sum + t.totalAmount, 0);
+      const dayTrx = dailySummary.get(dateStr);
       return {
         label: formatShortDateLabel(dateStr),
-        transactionsCount: dayTrx.length,
-        itemsCount,
-        revenue,
+        transactionsCount: Number(dayTrx?.transactions_count ?? 0),
+        itemsCount: Number(dayTrx?.items_count ?? 0),
+        revenue: Number(dayTrx?.revenue ?? 0),
       };
     });
   }
@@ -307,14 +286,14 @@ export const DashboardView: React.FC = () => {
   });
 
   // Prescription Percentage
-  const completedTrxList = transactions.filter(t => t.status === 'Selesai');
-  const prescriptionTrxList = completedTrxList.filter(t => t.isPrescription);
-  const prescriptionPercentage = completedTrxList.length > 0
-    ? Math.round((prescriptionTrxList.length / completedTrxList.length) * 100)
+  const completedCount = Number(dashboardSummary?.completed_count ?? 0);
+  const prescriptionCount = Number(dashboardSummary?.prescription_count ?? 0);
+  const prescriptionPercentage = completedCount > 0
+    ? Math.round((prescriptionCount / completedCount) * 100)
     : 0;
 
   // Recent 5 transactions
-  const recentTransactions = transactions.slice(0, 5);
+  const recentTransactions = dashboardSummary?.recent ?? [];
 
   // Critical items
   const lowStockMedicines = medicines.filter(m => m.stock <= m.minStock && m.isActive);
@@ -340,6 +319,8 @@ export const DashboardView: React.FC = () => {
           </button>
         </div>
       </div>
+
+      {dashboardError && <div role="alert" className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs font-semibold text-rose-700">Ringkasan transaksi gagal dimuat: {dashboardError}</div>}
 
       {/* Urgent Alert Banner if Expired or Low Stock */}
       {(expiredCount > 0 || lowStockCount > 0 || expiring30Count > 0) && (
@@ -383,7 +364,7 @@ export const DashboardView: React.FC = () => {
               {formatRupiah(totalSalesToday)}
             </span>
             <span className="text-[11px] text-emerald-600 font-medium">
-              {todayTransactions.length} Transaksi hari ini
+              {todayTransactionCount} Transaksi hari ini
             </span>
           </div>
         </div>
@@ -398,7 +379,7 @@ export const DashboardView: React.FC = () => {
           </div>
           <div className="mt-3">
             <span className="text-xl sm:text-2xl font-bold text-slate-900 block">
-              {todayTransactions.length}
+              {todayTransactionCount}
             </span>
             <span className="text-[11px] text-slate-500">Total sukses hari ini</span>
           </div>
@@ -438,7 +419,7 @@ export const DashboardView: React.FC = () => {
               </span>
             </div>
             <span className="text-[11px] text-slate-500 block mt-0.5">
-              {prescriptionTrxList.length} dari {completedTrxList.length} transaksi resep
+              {prescriptionCount} dari {completedCount} transaksi resep
             </span>
           </div>
         </div>
@@ -1056,7 +1037,7 @@ export const DashboardView: React.FC = () => {
                 onClick={() => setActiveTab('transactions')}
                 className="text-xs text-emerald-600 hover:text-emerald-700 font-semibold flex items-center gap-1"
               >
-                Lihat Semua ({transactions.length}) →
+                Lihat Semua ({Number(dashboardSummary?.transaction_count ?? 0)}) →
               </button>
             </div>
 

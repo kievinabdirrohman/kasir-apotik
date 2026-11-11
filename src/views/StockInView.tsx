@@ -1,9 +1,10 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { useApp } from '../context/AppContext';
 import { formatDateTime, formatRupiah, getWIBDateString, formatStockDisplay } from '../utils/formatters';
-import { Medicine, MedicineCategory, MedicineCustomPriceCustomer, StockHistory } from '../types';
+import { Medicine, MedicineCategory, MedicineCustomerPrice, MedicineCustomPriceCustomer, StockHistory } from '../types';
 import { MedicineUnitEditor, type EditableMedicineUnit, type EditableCustomPrice } from '../components/MedicineUnitEditor';
 import { MedicinePriceSummary } from '../components/MedicinePriceSummary';
+import { checkReceiptReference, getMedicineCustomerPrices, getMedicineDetails, getStockHistoryPage, type StockHistoryPage } from '../services/api';
 import { AVAILABLE_UNITS, getMedicineUnits, getPrimaryUnit, normalizeMedicineUnits, synchronizePrimaryUnit, synchronizeUnitPurchasePrices } from '../utils/unitConversion';
 import {
   PackagePlus,
@@ -51,6 +52,8 @@ interface BulkRestockItem {
 interface BulkOpnameState {
   physicalStock: number | string;
   note: string;
+  expectedRevision: number;
+  dirty: boolean;
 }
 
 const PaginationControls = ({
@@ -98,7 +101,7 @@ const PaginationControls = ({
 };
 
 export const StockInView: React.FC = () => {
-  const { medicines, customers, medicineCustomerPrices, addCustomer, addMedicine, updateMedicine, addStock, adjustStock, bulkAdjustStock, bulkAddStock, stockHistory, currentUser } = useApp();
+  const { medicines, customers, addCustomer, addMedicine, addStock, adjustStock, bulkAdjustStock, bulkAddStock, currentUser } = useApp();
 
   const [activeSubTab, setActiveSubTab] = useState<'masuk' | 'penyesuaian'>('masuk');
   const [restockItemType, setRestockItemType] = useState<'obat' | 'non_obat'>('obat');
@@ -149,6 +152,9 @@ export const StockInView: React.FC = () => {
   const [modalCustomerPriceCustomerId, setModalCustomerPriceCustomerId] = useState('');
   const [modalCustomerPrice, setModalCustomerPrice] = useState(0);
   const [pendingModalCustomerPrices, setPendingModalCustomerPrices] = useState<Array<{ customerId: string; price: number; unitId?: string }>>([]);
+  const [modalMedicineCustomerPrices, setModalMedicineCustomerPrices] = useState<MedicineCustomerPrice[]>([]);
+  const [modalDetailsLoading, setModalDetailsLoading] = useState(false);
+  const modalDetailsRequest = useRef(0);
 
   const quickAddStockCustomer = async (target: 'new' | 'restock') => {
     const name = window.prompt('Nama customer baru:')?.trim();
@@ -170,7 +176,7 @@ export const StockInView: React.FC = () => {
     const targetMed = target === 'restock' ? medicines.find(medicine => medicine.id === modalMedId) : undefined;
     const availableUnits = targetMed ? (modalUnitRows.length ? modalUnitRows : getMedicineUnits(targetMed)) : [];
     const selectedUnitId = availableUnits.find(unit => unit.unit === modalUnit)?.id;
-    if (pending.some(p => p.customerId === customerId && p.unitId === selectedUnitId) || (target === 'restock' && medicineCustomerPrices.some(p => p.medicineId === modalMedId && p.customerId === customerId && p.unitId === selectedUnitId))) {
+    if (pending.some(p => p.customerId === customerId && p.unitId === selectedUnitId) || (target === 'restock' && modalMedicineCustomerPrices.some(p => p.medicineId === modalMedId && p.customerId === customerId && p.unitId === selectedUnitId))) {
       setErrorMessage('Customer tersebut sudah memiliki harga untuk item dan satuan ini.');
       return;
     }
@@ -272,13 +278,31 @@ export const StockInView: React.FC = () => {
     setIsRestockModalOpen(true);
   };
 
-  const handleModalMedSelect = (medId: string) => {
+  const handleModalMedSelect = async (medId: string) => {
     setModalMedId(medId);
     setModalCustomerPriceCustomerId('');
     setModalCustomerPrice(0);
     setPendingModalCustomerPrices([]);
-    const targetMed = medicines.find(m => m.id === medId);
-    if (targetMed) {
+    const requestId = ++modalDetailsRequest.current;
+    setModalMedicineCustomerPrices([]);
+    if (!medId) {
+      setModalDetailsLoading(false);
+      setModalUnitRows([]);
+      setModalCustomPrices([]);
+      setModalNormalCustomerPrices([]);
+      return;
+    }
+    setModalDetailsLoading(true);
+    setModalUnitRows([]);
+    setModalCustomPrices([]);
+    setModalNormalCustomerPrices([]);
+    try {
+      const [targetMed, customerPrices] = await Promise.all([
+        getMedicineDetails(medId),
+        getMedicineCustomerPrices(medId),
+      ]);
+      if (requestId !== modalDetailsRequest.current) return;
+      setModalMedicineCustomerPrices(customerPrices);
       const units = getMedicineUnits(targetMed);
       const selectedUnit = getPrimaryUnit(targetMed);
       const primaryMultiplier = Math.max(1, Number(selectedUnit?.multiplierToBase) || 1);
@@ -313,6 +337,12 @@ export const StockInView: React.FC = () => {
       setModalSellingPrice(computedSellingPrice);
       setModalExpiredDate(targetMed.expiredDate || '');
       setModalNoBatch(targetMed.noBatch || '');
+    } catch (error) {
+      if (requestId === modalDetailsRequest.current) {
+        setErrorMessage(error instanceof Error ? error.message : String(error));
+      }
+    } finally {
+      if (requestId === modalDetailsRequest.current) setModalDetailsLoading(false);
     }
   };
 
@@ -325,6 +355,10 @@ export const StockInView: React.FC = () => {
     if (!modalMedId) {
       setErrorMessage('Mohon pilih sediaan obat / barang.');
       setTimeout(() => setErrorMessage(''), 3000);
+      return;
+    }
+    if (modalDetailsLoading || !modalUnitRows.length) {
+      setErrorMessage('Detail satuan barang masih dimuat. Tunggu sebentar lalu coba lagi.');
       return;
     }
     if (modalQty <= 0) {
@@ -359,6 +393,8 @@ export const StockInView: React.FC = () => {
     const fullNote = `[RESTOCK ${computedTaxType}] Supplier: ${modalSupplier || '-'} | Faktur: ${modalFakturNo || '-'} | Qty: ${qtyLabel} | HPP: ${formatRupiah(hpp)}${bhp > 0 ? ` + BHP: ${formatRupiah(bhp)}` : ''} | Margin: ${marginPct}% | Jual: ${formatRupiah(sell)} | ${modalNote || 'Restock via Dialog Modal'}`;
 
     try {
+      const referenceCheck = await checkReceiptReference(modalSupplier.trim(), modalFakturNo.trim());
+      if (referenceCheck.duplicate && !window.confirm(`Supplier ${modalSupplier} sudah memiliki faktur ${modalFakturNo} yang pernah diterima. Apakah ini penerimaan lanjutan yang baru?`)) return;
       const unitRows = modalUnitRows.length ? modalUnitRows : getMedicineUnits(targetMed);
       const configuredRows = synchronizeUnitPurchasePrices(unitRows, hpp).map((row, index) => ({
         ...row,
@@ -379,7 +415,7 @@ export const StockInView: React.FC = () => {
         sortOrder: index,
       }));
       const primaryUnit = configuredRows[0];
-      await updateMedicine(modalMedId, {
+      const masterPatch: Partial<Medicine> = {
         price: sell,
         purchasePrice: hpp * Math.max(1, Number(primaryUnit?.multiplierToBase) || 1),
         marginPct,
@@ -387,7 +423,7 @@ export const StockInView: React.FC = () => {
         units: configuredRows as unknown as Medicine['units'],
         customPrices: configuredCustomPrices,
         normalCustomerPrices: modalNormalCustomerPrices,
-      } as Partial<Medicine>);
+      };
       await addStock(modalMedId, totalPcsAdded, fullNote, {
         taxType: computedTaxType,
         purchasePrice: hpp,
@@ -400,7 +436,10 @@ export const StockInView: React.FC = () => {
         inputUnit: selectedUnit?.unit || modalUnit,
         inputQty: modalQty,
         inputMultiplier: mult,
-        updateMedicineMaster: true,
+        updateMedicineMaster: currentUser?.role === 'admin',
+        masterPatch,
+        supplier: modalSupplier.trim(),
+        invoiceNo: modalFakturNo.trim(),
       });
 
       setIsRestockModalOpen(false);
@@ -711,6 +750,7 @@ export const StockInView: React.FC = () => {
       newStock: number;
       diff: number;
       note: string;
+      expectedRevision: number;
     }[];
   }>({ isOpen: false, itemsToAdjust: [] });
 
@@ -720,8 +760,9 @@ export const StockInView: React.FC = () => {
       const next = { ...prev };
       let changed = false;
       medicines.forEach(m => {
-        if (next[m.id] === undefined) {
-          next[m.id] = { physicalStock: m.stock, note: '' };
+        if (!next[m.id]?.dirty) {
+          if (next[m.id]?.physicalStock === m.stock && next[m.id]?.expectedRevision === (m.revision ?? 1)) return;
+          next[m.id] = { physicalStock: m.stock, note: '', expectedRevision: m.revision ?? 1, dirty: false };
           changed = true;
         }
       });
@@ -748,6 +789,8 @@ export const StockInView: React.FC = () => {
   const [restockHistoryPage, setRestockHistoryPage] = useState(1);
   const [opnameMedicinesPage, setOpnameMedicinesPage] = useState(1);
   const [opnameHistoryPage, setOpnameHistoryPage] = useState(1);
+  const [restockHistoryData, setRestockHistoryData] = useState<StockHistoryPage | null>(null);
+  const [opnameHistoryData, setOpnameHistoryData] = useState<StockHistoryPage | null>(null);
 
   // Auto-reset pagination pages on filter changes
   useEffect(() => {
@@ -761,6 +804,30 @@ export const StockInView: React.FC = () => {
   useEffect(() => {
     setOpnameHistoryPage(1);
   }, [opnameHistorySearch, opnameHistoryTaxFilter, opnameHistoryItemTypeFilter]);
+
+  useEffect(() => {
+    if (activeSubTab !== 'masuk') return;
+    let active = true;
+    setRestockHistoryData(null);
+    const timer = window.setTimeout(() => {
+      getStockHistoryPage({ type: 'masuk', itemType: restockItemType, tax: restockHistoryTaxFilter, search: restockHistorySearch, page: restockHistoryPage, pageSize: ITEMS_PER_PAGE })
+        .then(data => { if (active) setRestockHistoryData(data); })
+        .catch(error => { if (active) { setRestockHistoryData(null); setErrorMessage(`Gagal memuat riwayat stok masuk: ${error instanceof Error ? error.message : String(error)}`); } });
+    }, restockHistorySearch ? 250 : 0);
+    return () => { active = false; window.clearTimeout(timer); };
+  }, [activeSubTab, restockItemType, restockHistoryTaxFilter, restockHistorySearch, restockHistoryPage, medicines]);
+
+  useEffect(() => {
+    if (activeSubTab !== 'penyesuaian') return;
+    let active = true;
+    setOpnameHistoryData(null);
+    const timer = window.setTimeout(() => {
+      getStockHistoryPage({ type: 'penyesuaian', itemType: opnameHistoryItemTypeFilter, tax: opnameHistoryTaxFilter, search: opnameHistorySearch, page: opnameHistoryPage, pageSize: ITEMS_PER_PAGE })
+        .then(data => { if (active) setOpnameHistoryData(data); })
+        .catch(error => { if (active) { setOpnameHistoryData(null); setErrorMessage(`Gagal memuat riwayat opname: ${error instanceof Error ? error.message : String(error)}`); } });
+    }, opnameHistorySearch ? 250 : 0);
+    return () => { active = false; window.clearTimeout(timer); };
+  }, [activeSubTab, opnameHistoryItemTypeFilter, opnameHistoryTaxFilter, opnameHistorySearch, opnameHistoryPage, medicines]);
 
   // States for Bulk Opname by Category Inputs
   const [bulkOpnameStockVal, setBulkOpnameStockVal] = useState<string>('');
@@ -868,15 +935,21 @@ export const StockInView: React.FC = () => {
 
     const fullNote = `[RESTOCK ${computedTaxType}] ${singleNote || 'Stok masuk manual'} | Qty: ${qtyLabel} | HPP: ${formatRupiah(hpp)}${bhp > 0 ? ` + BHP: ${formatRupiah(bhp)}` : ''} | Margin: ${marginPct}% | Jual: ${formatRupiah(sell)}`;
 
-    await addStock(selectedMedId, totalPcsAdded, fullNote, {
-      taxType: computedTaxType,
-      purchasePrice: hpp,
-      bhpAmount: bhp,
-      sellingPrice: sell,
-      ppnAmount: ppnAmountPerUnit * totalPcsAdded,
-      marginPct,
-      updateMedicineMaster: true,
-    });
+    try {
+      await addStock(selectedMedId, totalPcsAdded, fullNote, {
+        taxType: computedTaxType,
+        purchasePrice: hpp,
+        bhpAmount: bhp,
+        sellingPrice: sell,
+        ppnAmount: ppnAmountPerUnit * totalPcsAdded,
+        marginPct,
+        updateMedicineMaster: currentUser?.role === 'admin',
+      });
+    } catch (error) {
+      setErrorMessage(`Gagal menyimpan stok: ${error instanceof Error ? error.message : String(error)}`);
+      setTimeout(() => setErrorMessage(''), 5000);
+      return;
+    }
 
     setSuccessMessage(
       `Berhasil menambahkan +${qtyLabel} stok (${computedTaxType}) untuk "${targetMed.name}"! Margin Laba: ${marginPct}%.`
@@ -1154,11 +1227,19 @@ export const StockInView: React.FC = () => {
         sellingPrice: sell,
         ppnAmount: ppnAmountPerUnit * totalPcsAdded,
         marginPct,
-        updateMedicineMaster: item.updateMedicineMaster,
+        updateMedicineMaster: item.updateMedicineMaster && currentUser?.role === 'admin',
       };
     });
 
-    await bulkAddStock(itemsToAdd);
+    try {
+      const referenceCheck = await checkReceiptReference(bulkSupplier.trim(), bulkFakturNo.trim());
+      if (referenceCheck.duplicate && !window.confirm(`Supplier ${bulkSupplier} sudah memiliki faktur ${bulkFakturNo} yang pernah diterima. Apakah ini penerimaan lanjutan yang baru?`)) return;
+      await bulkAddStock(itemsToAdd, { supplier: bulkSupplier.trim(), invoiceNo: bulkFakturNo.trim() });
+    } catch (err: unknown) {
+      setErrorMessage(`Gagal menyimpan bulk stok: ${err instanceof Error ? err.message : String(err)}`);
+      setTimeout(() => setErrorMessage(''), 5000);
+      return;
+    }
 
     const totalQty = itemsToAdd.reduce((acc, curr) => acc + curr.amount, 0);
 
@@ -1267,7 +1348,13 @@ export const StockInView: React.FC = () => {
     }
 
     const targetMed = medicines.find(m => m.id === adjMedId);
-    await adjustStock(adjMedId, Number(newStock), adjNote || 'Penyesuaian stok opnam');
+    try {
+      await adjustStock(adjMedId, Number(newStock), adjNote || 'Penyesuaian stok opnam');
+    } catch (error) {
+      setErrorMessage(error instanceof Error ? error.message : 'Gagal menyimpan koreksi stok.');
+      setTimeout(() => setErrorMessage(''), 5000);
+      return;
+    }
 
     setSuccessMessage(
       `Penyesuaian stok opnam untuk "${targetMed?.name || 'Obat'}" berhasil disimpan (Stok fisik baru: ${newStock}).`
@@ -1286,6 +1373,8 @@ export const StockInView: React.FC = () => {
       [medId]: {
         ...prev[medId],
         physicalStock: val === '' ? '' : Math.max(0, Number(val)),
+        expectedRevision: prev[medId]?.dirty ? prev[medId].expectedRevision : medicines.find(m => m.id === medId)?.revision ?? 1,
+        dirty: true,
       },
     }));
   };
@@ -1296,6 +1385,8 @@ export const StockInView: React.FC = () => {
       [medId]: {
         ...prev[medId],
         note: noteVal,
+        expectedRevision: prev[medId]?.dirty ? prev[medId].expectedRevision : medicines.find(m => m.id === medId)?.revision ?? 1,
+        dirty: true,
       },
     }));
   };
@@ -1322,9 +1413,10 @@ export const StockInView: React.FC = () => {
           newStock: physNum,
           diff,
           note: data?.note || '',
+          expectedRevision: data?.expectedRevision ?? m.revision ?? 1,
         };
       })
-      .filter(item => item.diff !== 0);
+      .filter(item => bulkOpnameData[item.medicineId]?.dirty && item.diff !== 0);
 
     if (changedMedicines.length === 0) {
       setErrorMessage('Tidak ada perubahan stok fisik yang perlu disesuaikan.');
@@ -1344,9 +1436,16 @@ export const StockInView: React.FC = () => {
       newStock: item.newStock,
       note: `[BULK OPNAME] ${globalOpnameNote} ${item.note ? '- ' + item.note : ''}`.trim(),
       noBatch: globalOpnameNoBatch.trim() || undefined,
+      expectedRevision: item.expectedRevision,
     }));
 
-    await bulkAdjustStock(adjustments);
+    try {
+      await bulkAdjustStock(adjustments);
+    } catch (error) {
+      setErrorMessage(error instanceof Error ? error.message : 'Gagal menyimpan opname. Periksa konflik revisi dan coba kembali.');
+      setTimeout(() => setErrorMessage(''), 5000);
+      return;
+    }
 
     setBulkOpnameData(prev => {
       const next = { ...prev };
@@ -1355,6 +1454,8 @@ export const StockInView: React.FC = () => {
           next[adj.medicineId] = {
             physicalStock: adj.newStock,
             note: '',
+            expectedRevision: (medicines.find(m => m.id === adj.medicineId)?.revision ?? 1) + 1,
+            dirty: false,
           };
         }
       });
@@ -1386,6 +1487,8 @@ export const StockInView: React.FC = () => {
         next[m.id] = {
           ...next[m.id],
           physicalStock: m.stock,
+          expectedRevision: m.revision ?? 1,
+          dirty: false,
         };
       });
       return next;
@@ -1419,6 +1522,8 @@ export const StockInView: React.FC = () => {
         next[m.id] = {
           ...next[m.id],
           physicalStock: numVal,
+          expectedRevision: next[m.id]?.dirty ? next[m.id].expectedRevision : m.revision ?? 1,
+          dirty: true,
         };
       });
       return next;
@@ -1451,6 +1556,8 @@ export const StockInView: React.FC = () => {
         next[m.id] = {
           ...next[m.id],
           note: noteText,
+          expectedRevision: next[m.id]?.dirty ? next[m.id].expectedRevision : m.revision ?? 1,
+          dirty: true,
         };
       });
       return next;
@@ -1480,60 +1587,26 @@ export const StockInView: React.FC = () => {
     new Set(medicines.map(m => m.location).filter(Boolean))
   ).sort();
 
-  // Restock History Summary Stats (PPN vs Non-PPN) - filtered by restockItemType (Obat vs Non-Obat)
-  const allRestockLogs = React.useMemo(() => stockHistory.filter(sh => {
-    if (sh.type !== 'masuk') return false;
-    const med = medicines.find(m => m.id === sh.medicineId);
-    const itemType = sh.itemType || med?.itemType || 'obat';
-    if (restockItemType === 'obat') return itemType === 'obat';
-    if (restockItemType === 'non_obat') return itemType === 'non_obat';
-    return true;
-  }), [stockHistory, medicines, restockItemType]);
-  
-  const ppnRestockLogs = React.useMemo(() => allRestockLogs.filter(sh => getHistoryIsPpn(sh)), [allRestockLogs, getHistoryIsPpn]);
-
-  const nonPpnRestockLogs = React.useMemo(() => allRestockLogs.filter(sh => !getHistoryIsPpn(sh)), [allRestockLogs, getHistoryIsPpn]);
-
-  const restockPpnStats = React.useMemo(() => {
-    let totalTrx = ppnRestockLogs.length;
-    let totalQty = 0;
-    let totalHppCost = 0;
-    let totalPpnInput = 0;
-
-    ppnRestockLogs.forEach(sh => {
-      const qty = sh.amount || 0;
-      const med = medicines.find(m => m.id === sh.medicineId);
-      const hpp = sh.purchasePrice || (med?.purchasePrice || (med?.price ? Math.round(med.price * 0.75) : 0));
-      const ppnUnit = sh.ppnAmount ? sh.ppnAmount / (qty || 1) : Math.round(hpp - hpp / 1.11);
-      totalQty += qty;
-      totalHppCost += hpp * qty;
-      totalPpnInput += sh.ppnAmount || (ppnUnit * qty);
-    });
-
-    return { totalTrx, totalQty, totalHppCost, totalPpnInput };
-  }, [ppnRestockLogs, medicines]);
-
-  const restockNonPpnStats = React.useMemo(() => {
-    let totalTrx = nonPpnRestockLogs.length;
-    let totalQty = 0;
-    let totalHppCost = 0;
-
-    nonPpnRestockLogs.forEach(sh => {
-      const qty = sh.amount || 0;
-      const med = medicines.find(m => m.id === sh.medicineId);
-      const hpp = sh.purchasePrice || (med?.purchasePrice || (med?.price ? Math.round(med.price * 0.75) : 0));
-      totalQty += qty;
-      totalHppCost += hpp * qty;
-    });
-
-    return { totalTrx, totalQty, totalHppCost };
-  }, [nonPpnRestockLogs, medicines]);
+  const restockSummary = restockHistoryData?.summary;
+  const ppnRestockCount = Number(restockSummary?.ppn_count ?? 0);
+  const nonPpnRestockCount = Number(restockSummary?.non_ppn_count ?? 0);
+  const restockPpnStats = {
+    totalTrx: ppnRestockCount,
+    totalQty: Number(restockSummary?.ppn_qty ?? 0),
+    totalHppCost: Number(restockSummary?.ppn_hpp ?? 0),
+    totalPpnInput: Number(restockSummary?.ppn_input ?? 0),
+  };
+  const restockNonPpnStats = {
+    totalTrx: nonPpnRestockCount,
+    totalQty: Number(restockSummary?.non_ppn_qty ?? 0),
+    totalHppCost: Number(restockSummary?.non_ppn_hpp ?? 0),
+  };
 
   const handleResetAllOpnameToSystem = () => {
     setBulkOpnameData(prev => {
       const resetData: Record<string, BulkOpnameState> = {};
       medicines.forEach(m => {
-        resetData[m.id] = { physicalStock: m.stock, note: '' };
+        resetData[m.id] = { physicalStock: m.stock, note: '', expectedRevision: m.revision ?? 1, dirty: false };
       });
       return resetData;
     });
@@ -1585,18 +1658,8 @@ export const StockInView: React.FC = () => {
     };
   }, [medicines, bulkOpnameData, opnameItemTypeFilter]);
 
-  // Opnam Log Stats (PPN vs Non-PPN)
-  const allOpnameLogs = React.useMemo(() => stockHistory.filter(sh => {
-    if (sh.type !== 'penyesuaian') return false;
-    const med = medicines.find(m => m.id === sh.medicineId);
-    const itemType = sh.itemType || med?.itemType || 'obat';
-    if (opnameHistoryItemTypeFilter === 'obat') return itemType === 'obat';
-    if (opnameHistoryItemTypeFilter === 'non_obat') return itemType === 'non_obat';
-    return true;
-  }), [stockHistory, medicines, opnameHistoryItemTypeFilter]);
-
-  const ppnOpnameLogs = React.useMemo(() => allOpnameLogs.filter(sh => getHistoryIsPpn(sh)), [allOpnameLogs, getHistoryIsPpn]);
-  const nonPpnOpnameLogs = React.useMemo(() => allOpnameLogs.filter(sh => !getHistoryIsPpn(sh)), [allOpnameLogs, getHistoryIsPpn]);
+  const ppnOpnameCount = Number(opnameHistoryData?.summary.ppn_count ?? 0);
+  const nonPpnOpnameCount = Number(opnameHistoryData?.summary.non_ppn_count ?? 0);
 
   const filteredOpnameMedicines = medicines.filter(m => {
     if (!m.isActive) return false;
@@ -1628,65 +1691,18 @@ export const StockInView: React.FC = () => {
     return matchesSearch && matchesCategory && matchesLocation && matchesTax && matchesDiffOnly;
   });
 
-  // Filter Restock History
-  const filteredRestockHistory = stockHistory.filter(sh => {
-    if (sh.type !== 'masuk') return false;
-
-    const med = medicines.find(m => m.id === sh.medicineId);
-    const itemType = sh.itemType || med?.itemType || 'obat';
-    if (restockItemType === 'obat' && itemType !== 'obat') return false;
-    if (restockItemType === 'non_obat' && itemType !== 'non_obat') return false;
-
-    const isPpn = getHistoryIsPpn(sh);
-    if (restockHistoryTaxFilter === 'PPN' && !isPpn) return false;
-    if (restockHistoryTaxFilter === 'NON_PPN' && isPpn) return false;
-
-    const q = restockHistorySearch.toLowerCase();
-    return (
-      sh.medicineName.toLowerCase().includes(q) ||
-      sh.medicineCode.toLowerCase().includes(q) ||
-      sh.note.toLowerCase().includes(q) ||
-      (sh.user && sh.user.toLowerCase().includes(q))
-    );
-  });
-
-  // Filter Opname History
-  const filteredOpnameHistory = stockHistory.filter(sh => {
-    if (sh.type !== 'penyesuaian') return false;
-
-    const med = medicines.find(m => m.id === sh.medicineId);
-    const itemType = sh.itemType || med?.itemType || 'obat';
-    if (opnameHistoryItemTypeFilter === 'obat' && itemType !== 'obat') return false;
-    if (opnameHistoryItemTypeFilter === 'non_obat' && itemType !== 'non_obat') return false;
-
-    const isPpn = getHistoryIsPpn(sh);
-    if (opnameHistoryTaxFilter === 'PPN' && !isPpn) return false;
-    if (opnameHistoryTaxFilter === 'NON_PPN' && isPpn) return false;
-
-    const q = opnameHistorySearch.toLowerCase();
-    return (
-      sh.medicineName.toLowerCase().includes(q) ||
-      sh.medicineCode.toLowerCase().includes(q) ||
-      sh.note.toLowerCase().includes(q) ||
-      (sh.user && sh.user.toLowerCase().includes(q))
-    );
-  });
+  const filteredRestockHistory = restockHistoryData?.rows ?? [];
+  const filteredOpnameHistory = opnameHistoryData?.rows ?? [];
 
   // Paginated Lists
-  const paginatedRestockHistory = filteredRestockHistory.slice(
-    (restockHistoryPage - 1) * ITEMS_PER_PAGE,
-    restockHistoryPage * ITEMS_PER_PAGE
-  );
+  const paginatedRestockHistory = filteredRestockHistory;
 
   const paginatedOpnameMedicines = filteredOpnameMedicines.slice(
     (opnameMedicinesPage - 1) * ITEMS_PER_PAGE,
     opnameMedicinesPage * ITEMS_PER_PAGE
   );
 
-  const paginatedOpnameHistory = filteredOpnameHistory.slice(
-    (opnameHistoryPage - 1) * ITEMS_PER_PAGE,
-    opnameHistoryPage * ITEMS_PER_PAGE
-  );
+  const paginatedOpnameHistory = filteredOpnameHistory;
 
   return (
     <div className="space-y-6 pb-8">
@@ -1802,7 +1818,7 @@ export const StockInView: React.FC = () => {
                     <History className="w-4.5 h-4.5 text-emerald-600" />
                     Riwayat Penerimaan Stok Masuk (Terpisah PPN & Non-PPN)
                     <span className="bg-emerald-100 text-emerald-800 text-[10px] font-extrabold px-2 py-0.5 rounded-full">
-                      {filteredRestockHistory.length} Transaksi
+                      {restockHistoryData?.total ?? 0} Transaksi
                     </span>
                   </h3>
                   <p className="text-xs text-slate-500 mt-0.5">
@@ -1887,7 +1903,7 @@ export const StockInView: React.FC = () => {
                       : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
                   }`}
                 >
-                  Semua Log ({allRestockLogs.length})
+                  Semua Log ({Number(restockSummary?.total ?? 0)})
                 </button>
                 <button
                   type="button"
@@ -1898,7 +1914,7 @@ export const StockInView: React.FC = () => {
                       : 'bg-blue-50 text-blue-900 border-blue-200 hover:bg-blue-100'
                   }`}
                 >
-                  🏷️ Khusus Faktur PPN 11% ({ppnRestockLogs.length})
+                  🏷️ Khusus Faktur PPN 11% ({ppnRestockCount})
                 </button>
                 <button
                   type="button"
@@ -1909,7 +1925,7 @@ export const StockInView: React.FC = () => {
                       : 'bg-slate-100 text-slate-800 border-slate-300 hover:bg-slate-200'
                   }`}
                 >
-                  📦 Khusus Nota Non-PPN ({nonPpnRestockLogs.length})
+                  📦 Khusus Nota Non-PPN ({nonPpnRestockCount})
                 </button>
               </div>
 
@@ -2025,9 +2041,9 @@ export const StockInView: React.FC = () => {
               </div>
               <PaginationControls
                 currentPage={restockHistoryPage}
-                totalPages={Math.ceil(filteredRestockHistory.length / ITEMS_PER_PAGE)}
+                totalPages={Math.ceil((restockHistoryData?.total ?? 0) / ITEMS_PER_PAGE)}
                 onPageChange={setRestockHistoryPage}
-                totalItems={filteredRestockHistory.length}
+                totalItems={restockHistoryData?.total ?? 0}
                 itemsPerPage={ITEMS_PER_PAGE}
               />
             </div>
@@ -2069,7 +2085,7 @@ export const StockInView: React.FC = () => {
                   opnameTab === 'log' ? 'bg-emerald-800 text-white' : 'bg-slate-100 text-slate-700'
                 }`}
               >
-                {filteredOpnameHistory.length}
+                {opnameHistoryData?.total ?? 0}
               </span>
             </button>
           </div>
@@ -2523,7 +2539,7 @@ export const StockInView: React.FC = () => {
                     <History className="w-4.5 h-4.5 text-emerald-600" />
                     Riwayat Log Penyesuaian Stok Opnam (Terpisah PPN & Non-PPN)
                     <span className="bg-emerald-100 text-emerald-800 text-[10px] font-extrabold px-2 py-0.5 rounded-full">
-                      {filteredOpnameHistory.length} Audit Log
+                      {opnameHistoryData?.total ?? 0} Audit Log
                     </span>
                   </h3>
                 </div>
@@ -2578,7 +2594,7 @@ export const StockInView: React.FC = () => {
                           : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
                       }`}
                     >
-                      Semua ({allOpnameLogs.length})
+                      Semua ({Number(opnameHistoryData?.summary.total ?? 0)})
                     </button>
                     <button
                       type="button"
@@ -2589,7 +2605,7 @@ export const StockInView: React.FC = () => {
                           : 'bg-blue-50 text-blue-900 border-blue-200 hover:bg-blue-100'
                       }`}
                     >
-                      🏷️ PPN 11% ({ppnOpnameLogs.length})
+                      🏷️ PPN 11% ({ppnOpnameCount})
                     </button>
                     <button
                       type="button"
@@ -2600,7 +2616,7 @@ export const StockInView: React.FC = () => {
                           : 'bg-slate-100 text-slate-800 border-slate-300 hover:bg-slate-200'
                       }`}
                     >
-                      📦 Non-PPN ({nonPpnOpnameLogs.length})
+                      📦 Non-PPN ({nonPpnOpnameCount})
                     </button>
                   </div>
 
@@ -2689,9 +2705,9 @@ export const StockInView: React.FC = () => {
               </div>
               <PaginationControls
                 currentPage={opnameHistoryPage}
-                totalPages={Math.ceil(filteredOpnameHistory.length / ITEMS_PER_PAGE)}
+                totalPages={Math.ceil((opnameHistoryData?.total ?? 0) / ITEMS_PER_PAGE)}
                 onPageChange={setOpnameHistoryPage}
-                totalItems={filteredOpnameHistory.length}
+                totalItems={opnameHistoryData?.total ?? 0}
                 itemsPerPage={ITEMS_PER_PAGE}
               />
             </div>
@@ -3108,6 +3124,7 @@ export const StockInView: React.FC = () => {
                       );
                     })}
                 </select>
+                {modalDetailsLoading && <p className="mt-1 text-xs font-semibold text-emerald-700">Memuat satuan dan profil harga barang...</p>}
               </div>
 
               {/* Supplier & Faktur No */}
@@ -3351,9 +3368,9 @@ export const StockInView: React.FC = () => {
               {false && (
               <div className="bg-indigo-50 border border-indigo-200 p-4 rounded-2xl space-y-2">
                 <h4 className="font-extrabold text-slate-800 text-sm">Harga Jual Berdasarkan Customer (Opsional)</h4>
-                {medicineCustomerPrices.filter(p => p.medicineId === modalMedId).length > 0 && (
+                {modalMedicineCustomerPrices.length > 0 && (
                   <div className="space-y-1">
-                    {medicineCustomerPrices.filter(p => p.medicineId === modalMedId).map(cp => {
+                    {modalMedicineCustomerPrices.map(cp => {
                       const customer = customers.find(c => c.id === cp.customerId);
                       return <div key={cp.id} className="flex items-center justify-between bg-white p-2 rounded-xl border border-slate-200 text-sm">
                         <span className="font-bold">{customer?.name || 'Customer'} <span className="text-slate-500">({formatRupiah(cp.price)})</span></span>
@@ -3377,7 +3394,7 @@ export const StockInView: React.FC = () => {
                   <select value={modalCustomerPriceCustomerId} onChange={e => setModalCustomerPriceCustomerId(e.target.value)} className="flex-1 bg-white border border-indigo-200 rounded-xl px-3 py-2 font-bold">
                     <option value="">-- Tanpa Harga Customer --</option>
                     {customers.filter(c => c.status === 'Aktif').map(c => {
-                      const duplicate = medicineCustomerPrices.some(p => p.medicineId === modalMedId && p.customerId === c.id) || pendingModalCustomerPrices.some(p => p.customerId === c.id);
+                      const duplicate = modalMedicineCustomerPrices.some(p => p.medicineId === modalMedId && p.customerId === c.id) || pendingModalCustomerPrices.some(p => p.customerId === c.id);
                       return <option key={c.id} value={c.id} disabled={duplicate}>{c.name} ({c.memberNo}){duplicate ? ' — sudah ada harga' : ''}</option>;
                     })}
                   </select>
@@ -3413,10 +3430,11 @@ export const StockInView: React.FC = () => {
 
                 <button
                   type="submit"
-                  className="px-6 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold rounded-xl shadow-md transition-all flex items-center gap-2 cursor-pointer"
+                  disabled={modalDetailsLoading}
+                  className="px-6 py-2.5 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white font-extrabold rounded-xl shadow-md transition-all flex items-center gap-2 cursor-pointer"
                 >
                   <CheckCircle2 className="w-4 h-4" />
-                  Simpan & Tambahkan Stok
+                  {modalDetailsLoading ? 'Memuat detail...' : 'Simpan & Tambahkan Stok'}
                 </button>
               </div>
             </form>

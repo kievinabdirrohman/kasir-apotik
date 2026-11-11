@@ -72,6 +72,7 @@ export interface MedicineCustomPrice {
 
 export interface Medicine {
   id: string;
+  revision?: number;
   code: string;
   name: string;
   category: MedicineCategory;

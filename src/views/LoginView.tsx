@@ -5,8 +5,9 @@ import bannerImg from '../assets/banner.webp';
 import logoImg from '../assets/logo.png';
 
 export const LoginView: React.FC = () => {
-  const { login, settings } = useApp();
+  const { login, bootstrapAdmin, needsBootstrap, settings } = useApp();
 
+  const [name, setName] = useState('');
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
@@ -15,24 +16,19 @@ export const LoginView: React.FC = () => {
   const [isLoading, setIsLoading] = useState(false);
   const [showHelp, setShowHelp] = useState(false);
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMsg('');
 
-    if (!username.trim() || !password) {
-      setErrorMsg('Mohon isi username dan password Anda.');
+    if (!username.trim() || !password || (needsBootstrap && !name.trim())) {
+      setErrorMsg(needsBootstrap ? 'Isi nama admin, username, dan password.' : 'Mohon isi username dan password Anda.');
       return;
     }
 
     setIsLoading(true);
-    setTimeout(() => {
-      const res = login(username, password);
-      setIsLoading(false);
-
-      if (!res.success) {
-        setErrorMsg(res.message);
-      }
-    }, 400);
+    const res = needsBootstrap ? await bootstrapAdmin(name, username, password) : await login(username, password);
+    setIsLoading(false);
+    if (!res.success) setErrorMsg(res.message);
   };
 
   return (
@@ -65,12 +61,12 @@ export const LoginView: React.FC = () => {
                   {settings?.name || 'Apotek Az Zainiyah'}
                 </h1>
                 <p className="text-xs font-bold text-emerald-600 uppercase tracking-wider">
-                  Portal Masuk Otentikasi
+                  {needsBootstrap ? 'Penyiapan Admin Awal' : 'Portal Masuk Otentikasi'}
                 </p>
               </div>
             </div>
             <p className="text-xs text-slate-500 leading-relaxed">
-              Silakan masuk menggunakan username dan password yang terdaftar untuk mengakses kasir POS, stok obat, resep, dan keuangan.
+              {needsBootstrap ? 'Buat akun admin pertama untuk mengamankan database apotek ini.' : 'Masuk menggunakan username dan password yang terdaftar untuk mengakses aplikasi.'}
             </p>
           </div>
 
@@ -84,6 +80,12 @@ export const LoginView: React.FC = () => {
 
           {/* Login Form */}
           <form onSubmit={handleSubmit} className="space-y-5">
+            {needsBootstrap && (
+              <div>
+                <label className="block text-xs font-extrabold text-slate-700 mb-2">Nama Admin</label>
+                <input type="text" required value={name} onChange={e => setName(e.target.value)} placeholder="Nama lengkap" className="w-full px-4 py-3.5 bg-slate-50 border border-slate-200 rounded-2xl text-xs font-bold text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500 focus:bg-white" />
+              </div>
+            )}
             {/* Username Field */}
             <div>
               <label className="block text-xs font-extrabold text-slate-700 mb-2">Username Login</label>
@@ -125,6 +127,7 @@ export const LoginView: React.FC = () => {
                   value={password}
                   onChange={e => setPassword(e.target.value)}
                   placeholder="Masukkan password Anda"
+                  minLength={needsBootstrap ? 8 : undefined}
                   className="w-full pl-11 pr-11 py-3.5 bg-slate-50 border border-slate-200 rounded-2xl text-xs font-bold text-slate-800 placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-emerald-500 focus:bg-white transition-all"
                 />
                 <button
@@ -147,7 +150,7 @@ export const LoginView: React.FC = () => {
                 <span>Memverifikasi Akses...</span>
               ) : (
                 <>
-                  <span className="text-sm">Masuk ke Sistem</span>
+                  <span className="text-sm">{needsBootstrap ? 'Buat Admin & Masuk' : 'Masuk ke Sistem'}</span>
                   <ArrowRight className="w-4 h-4" />
                 </>
               )}
