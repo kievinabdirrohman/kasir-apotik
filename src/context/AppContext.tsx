@@ -103,6 +103,7 @@ interface AppContextType {
       ppnAmount?: number;
       marginPct?: number;
       noBatch?: string;
+      expiredDate?: string;
       inputUnitId?: string;
       inputUnit?: string;
       inputQty?: number;
@@ -239,7 +240,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
   const [isReceiptModalOpen, setIsReceiptModalOpen] = useState<boolean>(false);
 
   const applyInventoryResult = (
-    result: { movements?: Array<{ medicineId: string; newStock: number; revision?: number }> },
+    result: { movements?: Array<{ medicineId: string; newStock: number; revision?: number; expiredDate?: string }> },
     masterPatches: Map<string, Partial<Medicine>> = new Map(),
   ) => {
     const movements = result.movements ?? [];
@@ -249,7 +250,13 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         return prev.map(medicine => {
           const movement = changes.get(medicine.id);
           if (!movement || Number(medicine.revision ?? 0) > Number(movement.revision ?? Number.MAX_SAFE_INTEGER)) return medicine;
-          return { ...medicine, ...masterPatches.get(medicine.id), stock: movement.newStock, revision: movement.revision ?? medicine.revision };
+          return {
+            ...medicine,
+            ...masterPatches.get(medicine.id),
+            ...(movement.expiredDate === undefined ? {} : { expiredDate: movement.expiredDate }),
+            stock: movement.newStock,
+            revision: movement.revision ?? medicine.revision,
+          };
         });
       });
     }
@@ -383,6 +390,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       ppnAmount?: number;
       marginPct?: number;
       noBatch?: string;
+      expiredDate?: string;
       inputUnitId?: string;
       inputUnit?: string;
       inputQty?: number;
@@ -418,6 +426,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       medicineId, amount, note: note || 'Stok masuk manual', taxType: details?.taxType,
       purchasePrice: details?.purchasePrice, sellingPrice: details?.sellingPrice, ppnAmount: details?.ppnAmount,
       marginPct: details?.marginPct, bhpAmount: details?.bhpAmount, noBatch: details?.noBatch,
+      expiredDate: details?.expiredDate,
       inputUnitId: details?.inputUnitId, inputQty: details?.inputQty, inputMultiplier: details?.inputMultiplier,
       ...(Object.keys(masterPatch).length ? { masterPatch, expectedRevision: target.revision ?? 1 } : {}),
     }], `receipt:${medicineId}`, details?.supplier || details?.invoiceNo ? { supplier: details.supplier || '', invoiceNo: details.invoiceNo || '' } : undefined);

@@ -7,6 +7,7 @@ import { buildCustomerSearchIndex, customerDisplayLabel, searchCustomerIndex, ty
 import { buildMedicineLookup, buildMedicineSearchIndex, searchMedicineCatalog } from '../utils/medicineSearch';
 import { getMedicineDetails } from '../services/api';
 import { InlineNotice } from '../components/InlineNotice';
+import { CustomerAutocomplete } from '../components/CustomerAutocomplete';
 import {
   ShoppingCart,
   Search,
@@ -79,11 +80,11 @@ const CustomerPriceAutocomplete: React.FC<CustomerPriceAutocompleteProps> = ({ p
   const [open, setOpen] = useState(false);
   const [highlightedIndex, setHighlightedIndex] = useState(0);
   const matchingCustomerIds = useMemo(
-    () => new Set(searchCustomerIndex(customerIndex, query).map(customer => customer.id)),
+    () => new Set(searchCustomerIndex(customerIndex, query).slice(0, 30).map(customer => customer.id)),
     [customerIndex, query],
   );
   const filteredPrices = useMemo(
-    () => prices.filter(price => matchingCustomerIds.has(price.customerId)),
+    () => prices.filter(price => matchingCustomerIds.has(price.customerId)).slice(0, 30),
     [matchingCustomerIds, prices],
   );
 
@@ -167,110 +168,6 @@ const CustomerPriceAutocomplete: React.FC<CustomerPriceAutocompleteProps> = ({ p
   );
 };
 
-type CustomerAutocompleteProps = {
-  customerIndex: CustomerSearchIndex;
-  value: string;
-  onChange: (customerId: string) => void;
-};
-
-const CustomerAutocomplete: React.FC<CustomerAutocompleteProps> = ({ customerIndex, value, onChange }) => {
-  const selectedCustomer = value ? customerIndex.byId.get(value) : undefined;
-  const selectedLabel = customerDisplayLabel(selectedCustomer);
-  const [query, setQuery] = useState(selectedCustomer ? selectedLabel : '');
-  const [open, setOpen] = useState(false);
-  const [highlightedIndex, setHighlightedIndex] = useState(0);
-
-  useEffect(() => {
-    setQuery(selectedCustomer ? selectedLabel : '');
-  }, [selectedCustomer, selectedLabel]);
-
-  const filteredCustomers = useMemo(() => searchCustomerIndex(customerIndex, query), [customerIndex, query]);
-  const options = useMemo(() => [undefined, ...filteredCustomers], [filteredCustomers]);
-
-  const selectCustomer = (customer?: Customer) => {
-    onChange(customer?.id || '');
-    setQuery(customer ? customerDisplayLabel(customer) : '');
-    setOpen(false);
-    setHighlightedIndex(0);
-  };
-
-  return (
-    <div
-      className="relative"
-      onBlur={event => {
-        const nextTarget = event.relatedTarget as Node | null;
-        if (!nextTarget || !event.currentTarget.contains(nextTarget)) {
-          setOpen(false);
-          setQuery(selectedCustomer ? selectedLabel : '');
-        }
-      }}
-    >
-      <input
-        type="text"
-        value={query}
-        onChange={event => {
-          setQuery(event.currentTarget.value);
-          setOpen(true);
-          setHighlightedIndex(0);
-        }}
-        onFocus={event => {
-          event.currentTarget.select();
-          setOpen(true);
-          setHighlightedIndex(0);
-        }}
-        onKeyDown={event => {
-          if (event.key === 'Escape') {
-            event.preventDefault();
-            setOpen(false);
-            setQuery(selectedCustomer ? selectedLabel : '');
-          } else if (event.key === 'ArrowDown' && options.length) {
-            event.preventDefault();
-            setOpen(true);
-            setHighlightedIndex(index => Math.min(index + 1, options.length - 1));
-          } else if (event.key === 'ArrowUp' && options.length) {
-            event.preventDefault();
-            setHighlightedIndex(index => Math.max(index - 1, 0));
-          } else if (event.key === 'Enter' && options[highlightedIndex] !== undefined) {
-            event.preventDefault();
-            selectCustomer(options[highlightedIndex]);
-          } else if (event.key === 'Enter' && highlightedIndex === 0) {
-            event.preventDefault();
-            selectCustomer();
-          }
-        }}
-        role="combobox"
-        aria-expanded={open}
-        aria-autocomplete="list"
-        aria-label="Cari customer atau member"
-        placeholder="Cari nama, nomor member, atau telepon..."
-        className="w-full px-3 py-1.5 rounded-xl bg-slate-50 border border-slate-200 text-xs focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500"
-      />
-      {open && (
-        <div role="listbox" className="absolute z-30 mt-1 max-h-52 w-full overflow-y-auto rounded-xl border border-slate-200 bg-white p-1 shadow-xl">
-          {options.map((customer, index) => (
-            <button
-              key={customer?.id || 'customer-empty'}
-              type="button"
-              onPointerDown={event => {
-                event.preventDefault();
-                selectCustomer(customer);
-              }}
-              aria-selected={index === highlightedIndex}
-              className={`flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-left text-xs ${index === highlightedIndex ? 'bg-emerald-50' : 'hover:bg-slate-50'}`}
-            >
-              <span className="min-w-0">
-                <span className="block truncate font-bold text-slate-700">{customer ? customer.name : 'Customer Umum (Non-Member)'}</span>
-                {customer && <span className="block truncate text-[10px] text-slate-400">{customer.memberNo} · {customer.phone || '-'}</span>}
-              </span>
-            </button>
-          ))}
-          {options.length === 1 && <span className="block px-2.5 py-2 text-xs text-slate-400">Customer tidak ditemukan.</span>}
-        </div>
-      )}
-    </div>
-  );
-};
-
 export const PosView: React.FC = () => {
   const {
     medicines,
@@ -328,6 +225,13 @@ export const PosView: React.FC = () => {
   const [customerAutoSelected, setCustomerAutoSelected] = useState(false);
   const customerIndex = useMemo(() => buildCustomerSearchIndex(customers), [customers]);
   const [selectedDoctorId, setSelectedDoctorId] = useState<string>('');
+  const [doctorSearch, setDoctorSearch] = useState('');
+  const [showDoctorOptions, setShowDoctorOptions] = useState(false);
+  const doctorById = useMemo(() => new Map(doctors.map(doctor => [doctor.id, doctor])), [doctors]);
+  const doctorOptions = useMemo(() => {
+    const query = doctorSearch.trim().toLowerCase();
+    return doctors.filter(doctor => doctor.status === 'Aktif' && (!query || doctor.name.toLowerCase().includes(query) || doctor.phone.toLowerCase().includes(query))).slice(0, 30);
+  }, [doctors, doctorSearch]);
   const [isPrescription, setIsPrescription] = useState<boolean>(false);
   const [prescriptionNote, setPrescriptionNote] = useState<string>('');
   const [paymentMethod, setPaymentMethod] = useState<'Tunai' | 'QRIS' | 'Transfer'>('Tunai');
@@ -826,7 +730,7 @@ export const PosView: React.FC = () => {
   const nonPpnItemsSubtotal = nonPpnItemsInCart.reduce((sum, item) => sum + item.subtotal, 0);
 
   // Selected Doctor & Prescription calculations
-  const selectedDoctor = doctors.find(d => d.id === selectedDoctorId);
+  const selectedDoctor = doctorById.get(selectedDoctorId);
 
   let calculatedTotalAmount = rawCartSubtotal;
   let effectiveMarkupRate = 0;
@@ -1584,27 +1488,46 @@ export const PosView: React.FC = () => {
                           </span>
                         )}
                       </div>
-                      <select
-                        value={selectedDoctorId}
-                        onChange={e => {
-                          const docId = e.target.value;
-                          setSelectedDoctorId(docId);
-                        }}
-                        className={`w-full px-3 py-1.5 rounded-xl text-xs focus:outline-none focus:ring-2 font-semibold transition-all ${
-                          !selectedDoctorId
-                            ? 'bg-rose-50/50 border-2 border-rose-400 text-rose-900 focus:ring-rose-500/30 shadow-2xs'
-                            : 'bg-white border border-slate-300 text-slate-900 focus:ring-indigo-500/20 focus:border-indigo-500'
-                        }`}
-                      >
-                        <option key="" value="">-- Pilih Dokter Pemberi Resep (Wajib) --</option>
-                        {doctors
-                          .filter(d => d.status === 'Aktif')
-                          .map(d => (
-                            <option key={d.id} value={d.id}>
-                              {d.name}
-                            </option>
+                      <div className="relative" onBlur={event => {
+                        const nextTarget = event.relatedTarget as Node | null;
+                        if (!nextTarget || !event.currentTarget.contains(nextTarget)) setShowDoctorOptions(false);
+                      }}>
+                        <input
+                          type="search"
+                          value={doctorSearch}
+                          onChange={event => { setDoctorSearch(event.currentTarget.value); setShowDoctorOptions(true); }}
+                          onFocus={() => setShowDoctorOptions(true)}
+                          aria-label="Cari dokter pemberi resep"
+                          placeholder={selectedDoctor?.name || '-- Cari dokter pemberi resep (wajib) --'}
+                          className={`w-full px-3 py-1.5 rounded-xl text-xs focus:outline-none focus:ring-2 font-semibold transition-all ${
+                            !selectedDoctorId
+                              ? 'bg-rose-50/50 border-2 border-rose-400 text-rose-900 focus:ring-rose-500/30 shadow-2xs'
+                              : 'bg-white border border-slate-300 text-slate-900 focus:ring-indigo-500/20 focus:border-indigo-500'
+                          }`}
+                        />
+                        {showDoctorOptions && <div role="listbox" className="absolute z-30 mt-1 max-h-52 w-full overflow-y-auto rounded-xl border border-slate-200 bg-white p-1 shadow-xl">
+                          {doctorOptions.map(doctor => (
+                            <button
+                              key={doctor.id}
+                              type="button"
+                              role="option"
+                              aria-selected={doctor.id === selectedDoctorId}
+                              onPointerDown={event => {
+                                event.preventDefault();
+                                setSelectedDoctorId(doctor.id);
+                                setDoctorSearch('');
+                                setShowDoctorOptions(false);
+                              }}
+                              className="block w-full rounded-lg px-3 py-2 text-left text-xs font-semibold hover:bg-indigo-50"
+                            >
+                              <span className="block truncate">{doctor.name}</span>
+                              <span className="block text-[10px] text-slate-500">{doctor.phone}</span>
+                            </button>
                           ))}
-                      </select>
+                          {!doctorOptions.length && <span className="block px-3 py-2 text-xs text-slate-400">Dokter tidak ditemukan.</span>}
+                        </div>}
+                      </div>
+                      {selectedDoctor && <div className="flex items-center justify-between text-[10px] text-indigo-700"><span>Terpilih: {selectedDoctor.name}</span><button type="button" onClick={() => setSelectedDoctorId('')} className="font-bold underline">Hapus pilihan</button></div>}
                     </div>
 
                     {!selectedDoctorId ? (

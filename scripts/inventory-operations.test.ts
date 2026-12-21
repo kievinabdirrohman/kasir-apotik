@@ -275,6 +275,10 @@ try {
   assert.equal((primary.db.prepare("SELECT COUNT(*) AS count FROM stock_history WHERE transaction_id=? AND reversal_of IS NOT NULL").get(committedSale.id) as { count: number }).count, 1);
   assert.equal((primary.db.prepare('SELECT total_transactions FROM customers WHERE id=?').get('report-customer') as { total_transactions: number }).total_transactions, 0);
   assert.equal((primary.db.prepare('SELECT total_prescriptions FROM doctors WHERE id=?').get('report-doctor') as { total_prescriptions: number }).total_prescriptions, 0);
+  const completedSnapshot = await raw(first.baseUrl, `/api/reports/snapshot?from=${reportDate}&to=${reportDate}&history=0&status=Selesai`);
+  assert.equal(completedSnapshot.response.ok, true, completedSnapshot.json.error);
+  assert.equal(completedSnapshot.json.data.transactions.some((row: { id: string }) => row.id === committedSale.id), false, 'status-filtered report snapshot excludes canceled transactions');
+  assert.equal((await raw(first.baseUrl, `/api/reports/snapshot?from=${reportDate}&to=${reportDate}&status=invalid`)).response.status, 400);
   const mixedInventoryRace = await Promise.all([
     send(first.baseUrl, '/api/inventory/receipts', { operationId: randomUUID(), items: [{ medicineId: 'race-med', amount: 6, note: 'Beli bersamaan jual' }] }),
     send(second.baseUrl, '/api/transactions', salePayload(randomUUID())),

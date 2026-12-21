@@ -1643,6 +1643,10 @@ app.post('/api/inventory/receipts', async (req, res) => executeOperation(req, re
     const medicineId = String(item.medicineId ?? '');
     let medicine = db.prepare('SELECT * FROM medicines WHERE id = ?').get(medicineId) as Record<string, unknown> | undefined;
     if (!medicine) throw httpError(`Barang ${medicineId} tidak ditemukan`, 404);
+    const expiredDate = item.expiredDate === undefined ? undefined : String(item.expiredDate ?? '');
+    if (expiredDate !== undefined && expiredDate !== '' && !/^\d{4}-\d{2}-\d{2}$/.test(expiredDate)) {
+      throw httpError('Tanggal kedaluwarsa harus format YYYY-MM-DD');
+    }
     if (item.masterPatch && typeof item.masterPatch === 'object') {
       if (actor.role !== 'admin') throw httpError('Perubahan master saat penerimaan hanya boleh dilakukan admin', 403, 'FORBIDDEN');
       const patch = item.masterPatch as Record<string, unknown>;
@@ -1684,7 +1688,11 @@ app.post('/api/inventory/receipts', async (req, res) => executeOperation(req, re
     if (!Number.isSafeInteger(amount) || amount <= 0 || !Number.isSafeInteger(Number(medicine.stock) + amount)) throw httpError('Jumlah stok masuk harus bilangan bulat positif yang aman');
     const previousRows = db.prepare('SELECT stock FROM medicines WHERE id = ?').get(medicineId) as { stock: number };
     const nextStock = previousRows.stock + amount;
-    db.prepare('UPDATE medicines SET stock = stock + ?, revision = revision + 1, updated_at = ? WHERE id = ?').run(amount, now, medicineId);
+    if (expiredDate === undefined) {
+      db.prepare('UPDATE medicines SET stock = stock + ?, revision = revision + 1, updated_at = ? WHERE id = ?').run(amount, now, medicineId);
+    } else {
+      db.prepare('UPDATE medicines SET stock = stock + ?, expired_date = ?, revision = revision + 1, updated_at = ? WHERE id = ?').run(amount, expiredDate, now, medicineId);
+    }
     const historyId = randomUUID();
     const note = String(item.note ?? 'Penerimaan pembelian');
     db.prepare(`INSERT INTO stock_history
@@ -1702,7 +1710,11 @@ app.post('/api/inventory/receipts', async (req, res) => executeOperation(req, re
       });
     const history = db.prepare('SELECT * FROM stock_history WHERE id=?').get(historyId) as Record<string, unknown>;
     const historyResponse = toTS(history); historyResponse.user = historyResponse.userName; delete historyResponse.userName;
-    movements.push({ medicineId, amount, prevStock: previousRows.stock, newStock: nextStock, revision: Number(medicine.revision ?? 1) + 1, stockHistoryId: historyId, stockHistory: historyResponse });
+    movements.push({
+      medicineId, amount, prevStock: previousRows.stock, newStock: nextStock,
+      revision: Number(medicine.revision ?? 1) + 1, stockHistoryId: historyId,
+      expiredDate: expiredDate ?? String(medicine.expired_date ?? ''), stockHistory: historyResponse,
+    });
   }
   return { movements, reference: body.reference ?? null };
 }));
@@ -2612,28 +2624,27 @@ app.delete('/api/medicines/:id', (req, res) => {
 // Transactions
 // ---------------------------------------------------------------------------
 
-// Helper: fetch a transaction with its items by id
-function fetchTransactionWithItems(id: string): Record<string, unknown> | null {
-  const rows = db.prepare(`
-    SELECT t.*,
-      ti.medicine_id AS ti_medicine_id, ti.medicine_code AS ti_medicine_code,
-      ti.medicine_name AS ti_medicine_name, ti.unit AS ti_unit,
-      ti.price AS ti_price, ti.qty AS ti_qty, ti.subtotal AS ti_subtotal,
-      ti.is_ppn AS ti_is_ppn, ti.ppn_rate AS ti_ppn_rate,
-      ti.item_type AS ti_item_type, ti.unit_multiplier AS ti_unit_multiplier,
-      ti.unit_id AS ti_unit_id,
-      ti.purchase_price AS ti_purchase_price, ti.no_batch AS ti_no_batch,
-      ti.customer_id AS ti_customer_id, ti.customer_name AS ti_customer_name,
-      ti.price_source AS ti_price_source,
-       ti.pricing_mode AS ti_pricing_mode, ti.custom_price_id AS ti_custom_price_id,
-       ti.custom_quantity AS ti_custom_quantity, ti.custom_unit AS ti_custom_unit,
-       ti.custom_total_price AS ti_custom_total_price,
-       ti.margin_pct AS ti_margin_pct, ti.bhp_amount AS ti_bhp_amount,
-       ti.profit_amount AS ti_profit_amount
-    FROM transactions t
-    LEFT JOIN transaction_items ti ON ti.transaction_id = t.id
-    WHERE t.id = ?
-  `).all(id) as Record<string, unknown>[];
+const TRANSACTION_WITH_ITEMS_SELECT = `
+  SELECT t.*,
+    ti.medicine_id AS ti_medicine_id, ti.medicine_code AS ti_medicine_code,
+    ti.medicine_name AS ti_medicine_name, ti.unit AS ti_unit,
+    ti.price AS ti_price, ti.qty AS ti_qty, ti.subtotal AS ti_subtotal,
+    ti.is_ppn AS ti_is_ppn, ti.ppn_rate AS ti_ppn_rate,
+    ti.item_type AS ti_item_type, ti.unit_multiplier AS ti_unit_multiplier,
+    ti.unit_id AS ti_unit_id,
+    ti.purchase_price AS ti_purchase_price, ti.no_batch AS ti_no_batch,
+    ti.customer_id AS ti_customer_id, ti.customer_name AS ti_customer_name,
+    ti.price_source AS ti_price_source,
+    ti.pricing_mode AS ti_pricing_mode, ti.custom_price_id AS ti_custom_price_id,
+    ti.custom_quantity AS ti_custom_quantity, ti.custom_unit AS ti_custom_unit,
+    ti.custom_total_price AS ti_custom_total_price,
+    ti.margin_pct AS ti_margin_pct, ti.bhp_amount AS ti_bhp_amount,
+    ti.profit_amount AS ti_profit_amount
+  FROM transactions t
+  LEFT JOIN transaction_items ti ON ti.transaction_id = t.id
+`;
+
+function transactionFromJoinedRows(rows: Record<string, unknown>[]): Record<string, unknown> | null {
   if (!rows.length) return null;
   const headerRow = Object.fromEntries(Object.entries(rows[0]).filter(([k]) => !k.startsWith('ti_')));
   const tx: Record<string, unknown> = { ...toTS(headerRow), items: [] };
@@ -2657,6 +2668,34 @@ function fetchTransactionWithItems(id: string): Record<string, unknown> | null {
     }
   }
   return tx;
+}
+
+// Fetch large report ranges in batches instead of one SQL query per transaction.
+function fetchTransactionsWithItems(ids: string[]): Record<string, unknown>[] {
+  const transactions = new Map<string, Record<string, unknown>>();
+  for (let offset = 0; offset < ids.length; offset += 500) {
+    const batch = ids.slice(offset, offset + 500);
+    const rows = db.prepare(`${TRANSACTION_WITH_ITEMS_SELECT} WHERE t.id IN (${batch.map(() => '?').join(',')}) ORDER BY t.date DESC,t.id DESC`)
+      .all(...batch) as Record<string, unknown>[];
+    const rowsByTransaction = new Map<string, Record<string, unknown>[]>();
+    rows.forEach(row => {
+      const id = String(row['id']);
+      const transactionRows = rowsByTransaction.get(id) ?? [];
+      transactionRows.push(row);
+      rowsByTransaction.set(id, transactionRows);
+    });
+    rowsByTransaction.forEach((transactionRows, id) => {
+      const transaction = transactionFromJoinedRows(transactionRows);
+      if (transaction) transactions.set(id, transaction);
+    });
+  }
+  return ids.map(id => transactions.get(id)).filter((transaction): transaction is Record<string, unknown> => Boolean(transaction));
+}
+
+// Helper: fetch a transaction with its items by id
+function fetchTransactionWithItems(id: string): Record<string, unknown> | null {
+  const rows = db.prepare(`${TRANSACTION_WITH_ITEMS_SELECT} WHERE t.id = ?`).all(id) as Record<string, unknown>[];
+  return transactionFromJoinedRows(rows);
 }
 
 app.get('/api/dashboard/summary', (req, res) => {
@@ -2748,9 +2787,7 @@ app.get('/api/transactions/page', (req, res) => {
     const ids = (db.prepare(`SELECT t.id FROM transactions t ${where} ORDER BY t.date DESC,t.id DESC LIMIT ? OFFSET ?`)
       .all(...params, pageSize, (page - 1) * pageSize) as Array<{ id: string }>).map(row => row.id);
     const rows = ids.map(fetchTransactionWithItems).filter((row): row is Record<string, unknown> => Boolean(row));
-    const cashiers = (db.prepare("SELECT DISTINCT cashier_name FROM transactions WHERE COALESCE(cashier_name,'')<>'' ORDER BY cashier_name COLLATE NOCASE")
-      .all() as Array<{ cashier_name: string }>).map(row => row.cashier_name);
-    res.json({ success: true, data: { rows, total, page, pageSize, summary, cashiers } });
+    res.json({ success: true, data: { rows, total, page, pageSize, summary } });
   } catch (err: any) {
     console.error(err);
     res.status(500).json({ success: false, error: String(err.message) });
@@ -2761,13 +2798,15 @@ app.get('/api/reports/snapshot', (req, res) => {
   const from = String(req.query.from ?? '');
   const to = String(req.query.to ?? '');
   const includeHistory = req.query.history !== '0';
+  const status = String(req.query.status ?? '');
   const validDate = (value: string) => /^\d{4}-\d{2}-\d{2}$/.test(value) && !Number.isNaN(Date.parse(`${value}T00:00:00Z`)) && new Date(`${value}T00:00:00Z`).toISOString().slice(0, 10) === value;
   if (!validDate(from) || !validDate(to) || from > to) return fail(res, 400, 'Rentang tanggal snapshot tidak valid');
+  if (status && !['Selesai', 'Dibatalkan'].includes(status)) return fail(res, 400, 'Status snapshot tidak valid');
   try {
     const readSnapshot = db.transaction(() => {
       const asOf = new Date().toISOString();
-      const transactionIds = (db.prepare("SELECT id FROM transactions WHERE date(date,'+7 hours') BETWEEN ? AND ? ORDER BY date DESC,id DESC").all(from, to) as Array<{ id: string }>).map(row => row.id);
-      const transactions = transactionIds.map(fetchTransactionWithItems).filter((row): row is Record<string, unknown> => Boolean(row));
+      const transactionIds = (db.prepare(`SELECT id FROM transactions WHERE date(date,'+7 hours') BETWEEN ? AND ? ${status ? 'AND status=?' : ''} ORDER BY date DESC,id DESC`).all(...(status ? [from, to, status] : [from, to])) as Array<{ id: string }>).map(row => row.id);
+      const transactions = fetchTransactionsWithItems(transactionIds);
       const stockHistory = includeHistory ? (db.prepare("SELECT * FROM stock_history WHERE date(date,'+7 hours') BETWEEN ? AND ? ORDER BY updated_at DESC,date DESC,id DESC").all(from, to) as Record<string, unknown>[]).map(row => {
         const value = toTS(row); value.user = value.userName; delete value.userName; return value;
       }) : [];

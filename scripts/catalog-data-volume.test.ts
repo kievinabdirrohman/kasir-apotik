@@ -46,6 +46,22 @@ try {
   });
   seed.immediate();
 
+  const reportDate = new Date(Date.now() + 7 * 60 * 60 * 1000).toISOString().slice(0, 10);
+  const reportTimestamp = `${reportDate}T10:00:00.000+07:00`;
+  const insertTransaction = db.prepare(`INSERT INTO transactions (id,trx_no,date,cashier_name,cashier_username,total_amount,payment_method,payment_amount,change_amount)
+    VALUES (@id,@trxNo,@date,'Perf Admin','perf-admin',1000,'Tunai',1000,0)`);
+  const insertTransactionItem = db.prepare(`INSERT INTO transaction_items (transaction_id,medicine_id,medicine_code,medicine_name,unit,price,qty,subtotal)
+    VALUES (@transactionId,@medicineId,@code,@name,'Tablet',1000,1,1000)`);
+  const seedTransactions = db.transaction(() => {
+    for (let index = 0; index < 10_000; index++) {
+      const medicine = medicines[index];
+      const id = `volume-transaction-${index}`;
+      insertTransaction.run({ id, trxNo: `VOL-${String(index).padStart(6, '0')}`, date: reportTimestamp });
+      insertTransactionItem.run({ transactionId: id, medicineId: medicine.id, code: medicine.code, name: medicine.name });
+    }
+  });
+  seedTransactions.immediate();
+
   const catalogStarted = performance.now();
   const catalog = await request('/api/medicines/catalog', undefined, token);
   const catalogElapsed = performance.now() - catalogStarted;
@@ -60,7 +76,15 @@ try {
   assert.equal(history.json.data.rows.length, 20);
   assert.equal(history.json.data.total, 50_000);
 
-  console.log(`10k catalog response: ${catalogElapsed.toFixed(1)}ms; 100k history first page: ${historyElapsed.toFixed(1)}ms ✓`);
+  const reportStarted = performance.now();
+  const report = await request(`/api/reports/snapshot?from=${reportDate}&to=${reportDate}&history=0&status=Selesai`, undefined, token);
+  const reportElapsed = performance.now() - reportStarted;
+  assert.equal(report.response.ok, true, report.json.error);
+  assert.equal(report.json.data.transactions.length, 10_000);
+  assert.equal(report.json.data.transactions[0].items.length, 1);
+  assert.ok(reportElapsed < 1500, `10k transaction report snapshot took ${reportElapsed.toFixed(1)}ms`);
+
+  console.log(`10k catalog: ${catalogElapsed.toFixed(1)}ms; 100k history first page: ${historyElapsed.toFixed(1)}ms; 10k report snapshot: ${reportElapsed.toFixed(1)}ms ✓`);
 } finally {
   await new Promise<void>(resolve => server.close(() => resolve()));
   db.close();

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { useApp } from '../context/AppContext';
 import logoImg from '../assets/logo.png';
 import { ReportExportActions } from '../components/ReportExportActions';
@@ -40,6 +40,16 @@ export const TransactionsView: React.FC = () => {
     setLastTransaction,
     setIsReceiptModalOpen,
   } = useApp();
+
+  const medicineLookups = useMemo(() => {
+    const byId = new Map(medicines.map(medicine => [medicine.id, medicine]));
+    const byName = new Map<string, (typeof medicines)[number]>();
+    medicines.forEach(medicine => { if (!byName.has(medicine.name)) byName.set(medicine.name, medicine); });
+    return { byId, byName };
+  }, [medicines]);
+  const findMedicine = (item: { medicineId?: string; medicineName?: string }) =>
+    (item.medicineId ? medicineLookups.byId.get(item.medicineId) : undefined) ??
+    (item.medicineName ? medicineLookups.byName.get(item.medicineName) : undefined);
 
   const todayStr = getWIBDateString();
   const savedAuditFilters = loadAuditFilterState();
@@ -146,7 +156,6 @@ export const TransactionsView: React.FC = () => {
     setCancelReason('');
   };
 
-  const cashierOptions = pageData?.cashiers ?? [];
   const filteredTransactions = pageData?.rows ?? [];
   const totalOmset = Number(pageData?.summary.total_sales ?? 0);
   const totalPpnAmount = Number(pageData?.summary.total_ppn ?? 0);
@@ -203,7 +212,7 @@ export const TransactionsView: React.FC = () => {
   const getTransactionPriceTypeLabels = (transaction: Transaction) => Array.from(new Set(
     transaction.items.map(item => transactionItemPriceTypeLabel(
       item,
-      medicines.find(medicine => medicine.id === item.medicineId || medicine.name === item.medicineName),
+      findMedicine(item),
     ))
   )).join(', ');
 
@@ -530,18 +539,14 @@ export const TransactionsView: React.FC = () => {
                 <label className="block text-[10px] font-bold text-slate-500 mb-1">
                   Petugas Kasir
                 </label>
-                <select
-                  value={cashierFilter}
-                  onChange={e => setCashierFilter(e.target.value)}
+                <input
+                  type="search"
+                  value={cashierFilter === 'all' ? '' : cashierFilter}
+                  onChange={e => setCashierFilter(e.target.value || 'all')}
+                  placeholder="Semua petugas kasir"
+                  aria-label="Filter nama petugas kasir"
                   className="w-full px-3 py-1.5 rounded-xl bg-white border border-slate-200 font-medium text-slate-800 focus:outline-none"
-                >
-                  <option key="all" value="all">Semua Petugas Kasir</option>
-                  {cashierOptions.map(c => (
-                    <option key={c} value={c}>
-                      {c}
-                    </option>
-                  ))}
-                </select>
+                />
               </div>
             </div>
           </div>
@@ -1017,7 +1022,7 @@ export const TransactionsView: React.FC = () => {
                       </thead>
                       <tbody className="divide-y divide-slate-100">
                         {paginatedDetailItems.map((it, idx) => {
-                          const medInfo = medicines.find(m => m.id === it.medicineId || m.name === it.medicineName);
+                          const medInfo = findMedicine(it);
                           const itemIsPpn = getItemIsPpn(it, selectedTrxDetail, medInfo);
                           const itemDpp = Math.round(it.subtotal / (1 + (it.ppnRate || 11) / 100));
                           const itemPpnVal = itemIsPpn ? it.subtotal - itemDpp : 0;
@@ -1096,7 +1101,7 @@ export const TransactionsView: React.FC = () => {
                     // Round to whole rupiah first so tiny fractional cost/laba values never
                     // collapse to a misleading "Rp 0" under TOTAL DIBAYAR (maximumFractionDigits: 0).
                     const costAmount = Math.round(selectedTrxDetail.items.reduce((sum, item) => {
-                      const med = medicines.find(medicine => medicine.id === item.medicineId);
+                      const med = findMedicine(item);
                       return sum + transactionItemCost(item, med);
                     }, 0));
                     const productSubtotal = selectedTrxDetail.items.reduce((sum, item) => sum + Number(item.subtotal || 0), 0);

@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import type { Customer, MedicineCustomPrice, MedicineCustomPriceCustomer } from '../types';
 import { formatRupiah } from '../utils/formatters';
 import { AVAILABLE_UNITS, getBaseUnit, markupPctFromPrice, medicineUnitPackageCost, normalizeMedicineUnits, priceFromMarkup, synchronizePrimaryUnit, type MedicineUnitDraft } from '../utils/unitConversion';
@@ -116,6 +116,11 @@ const CustomerMultiCombobox: React.FC<{
   onChange: (customerIds: string[]) => void;
 }> = ({ customers, value, disabled = false, onChange }) => {
   const selected = new Set(value);
+  const [query, setQuery] = useState('');
+  const visibleCustomers = useMemo(() => {
+    const normalized = query.trim().toLowerCase();
+    return customers.filter(customer => !normalized || `${customer.name} ${customer.memberNo} ${customer.phone}`.toLowerCase().includes(normalized)).slice(0, 30);
+  }, [customers, query]);
   const label = value.length ? `${value.length} customer dipilih` : 'Pilih customer';
   return (
     <details className="group relative" aria-disabled={disabled}>
@@ -123,12 +128,14 @@ const CustomerMultiCombobox: React.FC<{
         <span>{label}</span><span className="text-slate-400 group-open:rotate-180">⌄</span>
       </summary>
       <div className="absolute z-30 mt-1 max-h-44 w-full overflow-y-auto rounded-lg border border-slate-200 bg-white p-1 shadow-lg">
-        {customers.map(customer => (
+        <input type="search" value={query} onChange={event => setQuery(event.currentTarget.value)} placeholder="Cari customer..." aria-label="Cari customer untuk harga khusus" className="sticky top-0 mb-1 w-full rounded border border-slate-200 bg-white px-2 py-1.5 text-xs" />
+        {visibleCustomers.map(customer => (
           <label key={customer.id} className="flex cursor-pointer items-center gap-2 rounded px-2 py-1.5 text-xs font-semibold hover:bg-indigo-50">
             <input type="checkbox" checked={selected.has(customer.id)} disabled={disabled} onChange={event => onChange(event.currentTarget.checked ? [...value, customer.id] : value.filter(id => id !== customer.id))} />
             <span>{customer.name} ({customer.memberNo || '-'})</span>
           </label>
         ))}
+        {!visibleCustomers.length && <span className="block px-2 py-1.5 text-xs text-slate-400">Customer tidak ditemukan.</span>}
       </div>
     </details>
   );

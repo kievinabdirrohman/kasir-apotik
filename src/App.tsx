@@ -4,19 +4,19 @@ import { Header } from './components/Header';
 import { Sidebar } from './components/Sidebar';
 import { ReceiptModal } from './components/ReceiptModal';
 
-import { LoginView } from './views/LoginView';
-import { DashboardView } from './views/DashboardView';
-import { MedicinesView } from './views/MedicinesView';
-import { CustomersView } from './views/CustomersView';
-import { DoctorsView } from './views/DoctorsView';
-import { StockInView } from './views/StockInView';
-import { PosView } from './views/PosView';
-import { TransactionsView } from './views/TransactionsView';
-import { ReportsView } from './views/ReportsView';
-import { FinancesView } from './views/FinancesView';
-import { UsersView } from './views/UsersView';
-import { SettingsView } from './views/SettingsView';
-import TutorialView from './views/TutorialView';
+const LoginView = React.lazy(() => import('./views/LoginView').then(module => ({ default: module.LoginView })));
+const DashboardView = React.lazy(() => import('./views/DashboardView').then(module => ({ default: module.DashboardView })));
+const MedicinesView = React.lazy(() => import('./views/MedicinesView').then(module => ({ default: module.MedicinesView })));
+const CustomersView = React.lazy(() => import('./views/CustomersView').then(module => ({ default: module.CustomersView })));
+const DoctorsView = React.lazy(() => import('./views/DoctorsView').then(module => ({ default: module.DoctorsView })));
+const StockInView = React.lazy(() => import('./views/StockInView').then(module => ({ default: module.StockInView })));
+const PosView = React.lazy(() => import('./views/PosView').then(module => ({ default: module.PosView })));
+const TransactionsView = React.lazy(() => import('./views/TransactionsView').then(module => ({ default: module.TransactionsView })));
+const ReportsView = React.lazy(() => import('./views/ReportsView').then(module => ({ default: module.ReportsView })));
+const FinancesView = React.lazy(() => import('./views/FinancesView').then(module => ({ default: module.FinancesView })));
+const UsersView = React.lazy(() => import('./views/UsersView').then(module => ({ default: module.UsersView })));
+const SettingsView = React.lazy(() => import('./views/SettingsView').then(module => ({ default: module.SettingsView })));
+const TutorialView = React.lazy(() => import('./views/TutorialView'));
 
 const MainContent: React.FC = () => {
   const { currentUser, activeTab } = useApp();
@@ -75,7 +75,9 @@ const MainContent: React.FC = () => {
           <Header onToggleSidebar={() => setIsSidebarOpen(prev => !prev)} />
 
           <main className="flex-1 p-4 sm:p-6 lg:p-8 w-full overflow-y-auto">
-            {renderActiveView()}
+            <React.Suspense fallback={<div role="status" className="py-8 text-center text-sm text-slate-500">Memuat halaman...</div>}>
+              {renderActiveView()}
+            </React.Suspense>
           </main>
         </div>
       </div>

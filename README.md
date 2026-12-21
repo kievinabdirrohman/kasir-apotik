@@ -141,4 +141,33 @@ npm run test:inventory-crash
 npm run test:api-idempotency
 npm run test:medicine-search-performance
 npm run test:catalog-data-volume
+npm run test:seed-desktop
 ```
+
+## 6. Data uji desktop Windows
+
+Seeder menambahkan **15.000 obat dan 1.000 barang non-obat** ke database yang dipilih,
+beserta 1.500 customer, 150 dokter, 3.000 transaksi, 9.000 item transaksi, 1.000 arus
+kas, multi-satuan, harga khusus, dan riwayat stok. Nama barang memakai label uji; akun,
+password, pengaturan, dan konfigurasi printer tidak diubah.
+
+1. Saat aplikasi masih terbuka, buka **Pengaturan → Lokasi Penyimpanan Data** dan salin path database.
+2. Keluar dari aplikasi desktop sepenuhnya.
+3. Dari root repo jalankan:
+
+   ```powershell
+   npm run seed:desktop -- --db "C:\path\yang-terlihat-di-pengaturan\apotek.db"
+   ```
+
+4. Saat diminta, ketik `YA` untuk mengonfirmasi aplikasi telah ditutup. Seeder membuat backup SQLite di sebelah database, memverifikasinya, lalu menulis fixture dalam satu transaksi. Simpan path backup yang dicetak di terminal.
+5. Buka desktop kembali. Coba katalog dengan kode `SEED15K-O-00002`, POS, data customer/dokter `Pelanggan Uji` / `Dokter Uji`, stok masuk dan opname, transaksi dan pembatalan, laporan, serta arus kas.
+
+Seeder mendukung database skema 63 sampai versi aplikasi saat ini. Setelah backup terverifikasi, seeder menjalankan migrasi aplikasi yang tertunda dan memastikan tabel pendukung operasi (`inventory_operations`, `auth_sessions`, `transaction_counters`) ada sebelum menulis fixture; migrasi dan fixture berada dalam satu transaksi. Skema di bawah versi 63, database yang lebih baru, atau database yang sudah berisi kode `SEED15K` ditolak. Jika migrasi atau pengisian gagal, semuanya dibatalkan dan backup tetap tersedia. Akun dan pengaturan tidak diubah.
+
+Untuk kembali ke kondisi sebelum seeding, tutup aplikasi sepenuhnya lalu jalankan dengan path backup yang dicetak oleh seeder:
+
+```powershell
+npm run restore:desktop -- --db "C:\path\apotek.db" --backup "C:\path\apotek.db.backup-TIMESTAMP"
+```
+
+Ketik `YA` saat diminta. Perintah ini membuat backup keselamatan dari database saat ini lalu memulihkan snapshot awal melalui SQLite backup API. Jika snapshot awal memakai skema lama yang didukung, migrasi aplikasi dijalankan kembali agar database siap dibuka. Perubahan setelah seeding ikut hilang dari database aktif.

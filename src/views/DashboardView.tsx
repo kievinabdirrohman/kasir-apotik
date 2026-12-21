@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   ResponsiveContainer,
   AreaChart,
@@ -296,8 +296,8 @@ export const DashboardView: React.FC = () => {
   const recentTransactions = dashboardSummary?.recent ?? [];
 
   // Critical items
-  const lowStockMedicines = medicines.filter(m => m.stock <= m.minStock && m.isActive);
-  const expiredMedicines = medicines.filter(m => getExpiredStatus(m.expiredDate).isExpired && m.isActive);
+  const lowStockMedicines = useMemo(() => medicines.filter(m => m.stock <= m.minStock && m.isActive), [medicines]);
+  const expiredMedicines = useMemo(() => medicines.filter(m => getExpiredStatus(m.expiredDate).isExpired && m.isActive), [medicines]);
 
   return (
     <div className="space-y-6 pb-8">

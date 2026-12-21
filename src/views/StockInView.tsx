@@ -1,11 +1,13 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { useApp } from '../context/AppContext';
-import { formatDateTime, formatRupiah, getWIBDateString, formatStockDisplay } from '../utils/formatters';
+import { formatDate, formatDateTime, formatRupiah, getWIBDateString, formatStockDisplay } from '../utils/formatters';
 import { Medicine, MedicineCategory, MedicineCustomerPrice, MedicineCustomPriceCustomer, StockHistory } from '../types';
 import { MedicineUnitEditor, type EditableMedicineUnit, type EditableCustomPrice } from '../components/MedicineUnitEditor';
 import { MedicinePriceSummary } from '../components/MedicinePriceSummary';
+import { CustomerAutocomplete } from '../components/CustomerAutocomplete';
 import { checkReceiptReference, getMedicineCustomerPrices, getMedicineDetails, getStockHistoryPage, type StockHistoryPage } from '../services/api';
 import { AVAILABLE_UNITS, getMedicineUnits, getPrimaryUnit, normalizeMedicineUnits, synchronizePrimaryUnit, synchronizeUnitPurchasePrices } from '../utils/unitConversion';
+import { buildCustomerSearchIndex } from '../utils/customerSearch';
 import {
   PackagePlus,
   History,
@@ -102,6 +104,24 @@ const PaginationControls = ({
 
 export const StockInView: React.FC = () => {
   const { medicines, customers, addCustomer, addMedicine, addStock, adjustStock, bulkAdjustStock, bulkAddStock, currentUser } = useApp();
+  const customerIndex = React.useMemo(() => buildCustomerSearchIndex(customers), [customers]);
+  const medicineById = React.useMemo(() => new Map(medicines.map(medicine => [medicine.id, medicine])), [medicines]);
+  const activeMedicineCounts = React.useMemo(() => {
+    const categories = new Map<string, number>();
+    const locations = new Map<string, number>();
+    let total = 0;
+    let medicineItems = 0;
+    let nonMedicineItems = 0;
+    medicines.forEach(medicine => {
+      if (!medicine.isActive) return;
+      total++;
+      categories.set(medicine.category, (categories.get(medicine.category) ?? 0) + 1);
+      if (medicine.location) locations.set(medicine.location, (locations.get(medicine.location) ?? 0) + 1);
+      if ((medicine.itemType || 'obat') === 'obat') medicineItems++;
+      else nonMedicineItems++;
+    });
+    return { categories, locations, total, medicineItems, nonMedicineItems };
+  }, [medicines]);
 
   const [activeSubTab, setActiveSubTab] = useState<'masuk' | 'penyesuaian'>('masuk');
   const [restockItemType, setRestockItemType] = useState<'obat' | 'non_obat'>('obat');
@@ -134,6 +154,9 @@ export const StockInView: React.FC = () => {
   const [isRestockModalOpen, setIsRestockModalOpen] = useState(false);
   const [modalItemType, setModalItemType] = useState<'obat' | 'non_obat'>('obat');
   const [modalMedId, setModalMedId] = useState('');
+  const selectedModalMedicine = medicineById.get(modalMedId);
+  const [modalMedicineSearch, setModalMedicineSearch] = useState('');
+  const [showModalMedicineOptions, setShowModalMedicineOptions] = useState(false);
   const [modalSupplier, setModalSupplier] = useState('PBF Kimia Farma');
   const [modalFakturNo, setModalFakturNo] = useState(`FK-${getWIBDateString().replace(/-/g, '')}-01`);
   const [modalNoBatch, setModalNoBatch] = useState('');
@@ -155,6 +178,13 @@ export const StockInView: React.FC = () => {
   const [modalMedicineCustomerPrices, setModalMedicineCustomerPrices] = useState<MedicineCustomerPrice[]>([]);
   const [modalDetailsLoading, setModalDetailsLoading] = useState(false);
   const modalDetailsRequest = useRef(0);
+  const modalMedicineOptions = React.useMemo(() => {
+    const query = modalMedicineSearch.trim().toLowerCase();
+    return medicines.filter(medicine => {
+      if (!medicine.id || !medicine.isActive || (modalItemType === 'obat' ? (medicine.itemType || 'obat') !== 'obat' : medicine.itemType !== 'non_obat')) return false;
+      return !query || medicine.name.toLowerCase().includes(query) || medicine.code.toLowerCase().includes(query);
+    }).slice(0, 30);
+  }, [medicines, modalItemType, modalMedicineSearch]);
 
   const quickAddStockCustomer = async (target: 'new' | 'restock') => {
     const name = window.prompt('Nama customer baru:')?.trim();
@@ -173,7 +203,7 @@ export const StockInView: React.FC = () => {
       setErrorMessage('Pilih customer dan isi harga khusus lebih dari 0.');
       return;
     }
-    const targetMed = target === 'restock' ? medicines.find(medicine => medicine.id === modalMedId) : undefined;
+    const targetMed = target === 'restock' ? medicineById.get(modalMedId) : undefined;
     const availableUnits = targetMed ? (modalUnitRows.length ? modalUnitRows : getMedicineUnits(targetMed)) : [];
     const selectedUnitId = availableUnits.find(unit => unit.unit === modalUnit)?.id;
     if (pending.some(p => p.customerId === customerId && p.unitId === selectedUnitId) || (target === 'restock' && modalMedicineCustomerPrices.some(p => p.medicineId === modalMedId && p.customerId === customerId && p.unitId === selectedUnitId))) {
@@ -246,26 +276,21 @@ export const StockInView: React.FC = () => {
     setModalUnit(unitName);
     const row = modalUnitRows.find(unit => unit.unit === unitName);
     if (row) {
-      setModalSellingPrice(medicines.find(medicine => medicine.id === modalMedId)?.price || 0);
+      setModalSellingPrice(medicineById.get(modalMedId)?.price || 0);
     }
   };
 
   // Open Restock Modal Handler
   const openRestockModal = (type: 'obat' | 'non_obat' = 'obat') => {
     setModalItemType(type);
+    setModalMedicineSearch('');
+    setShowModalMedicineOptions(false);
     const candidateMeds = medicines.filter(m => m.id && m.isActive && (m.itemType || 'obat') === type);
-    const defaultMed = candidateMeds[0] || medicines[0];
+    const defaultMed = candidateMeds[0];
     if (defaultMed) {
-      handleModalMedSelect(defaultMed.id);
+      void handleModalMedSelect(defaultMed.id);
     } else {
-      setModalMedId('');
-      setModalUnitRows([]);
-      setModalCustomPrices([]);
-      setModalNormalCustomerPrices([]);
-      setModalPurchasePrice(0);
-      setModalBhpAmount(0);
-      setModalMarginPct(20);
-      setModalSellingPrice(0);
+      void handleModalMedSelect('');
     }
     setModalQty(10);
     setModalSupplier('PBF Kimia Farma');
@@ -285,11 +310,17 @@ export const StockInView: React.FC = () => {
     setPendingModalCustomerPrices([]);
     const requestId = ++modalDetailsRequest.current;
     setModalMedicineCustomerPrices([]);
+    setModalExpiredDate('');
+    setModalNoBatch('');
     if (!medId) {
       setModalDetailsLoading(false);
       setModalUnitRows([]);
       setModalCustomPrices([]);
       setModalNormalCustomerPrices([]);
+      setModalPurchasePrice(0);
+      setModalBhpAmount(0);
+      setModalMarginPct(20);
+      setModalSellingPrice(0);
       return;
     }
     setModalDetailsLoading(true);
@@ -367,7 +398,7 @@ export const StockInView: React.FC = () => {
       return;
     }
 
-    const targetMed = medicines.find(m => m.id === modalMedId);
+    const targetMed = medicineById.get(modalMedId);
     if (!targetMed) {
       setErrorMessage('Obat tidak ditemukan. Mohon pilih ulang sediaan.');
       setTimeout(() => setErrorMessage(''), 4000);
@@ -432,6 +463,7 @@ export const StockInView: React.FC = () => {
         ppnAmount: isPpn ? Math.round((hpp - hpp / 1.11) * totalPcsAdded) : 0,
         marginPct,
         noBatch: modalNoBatch.trim() || undefined,
+        expiredDate: modalExpiredDate,
         inputUnitId: selectedUnit?.id,
         inputUnit: selectedUnit?.unit || modalUnit,
         inputQty: modalQty,
@@ -605,7 +637,7 @@ export const StockInView: React.FC = () => {
   // Update Single Restock Defaults when medicine is selected
   useEffect(() => {
     if (selectedMedId) {
-      const targetMed = medicines.find(m => m.id === selectedMedId);
+      const targetMed = medicineById.get(selectedMedId);
       if (targetMed) {
         const isPpn = (targetMed.isPpnIncluded ?? true) && (targetMed.ppnRate ?? 11) > 0;
         const tax = isPpn ? 'PPN' : 'NON_PPN';
@@ -839,7 +871,7 @@ export const StockInView: React.FC = () => {
     if (sh.taxType === 'NON_PPN') return false;
     if (sh.note && sh.note.includes('NON_PPN')) return false;
     if (sh.note && (sh.note.includes('RESTOCK PPN') || sh.note.includes('Faktur PPN') || sh.note.includes('Tax: PPN'))) return true;
-    const med = medicines.find(m => m.id === sh.medicineId);
+    const med = medicineById.get(sh.medicineId);
     if (med) {
       return (med.isPpnIncluded ?? true) && (med.ppnRate ?? 11) > 0;
     }
@@ -851,7 +883,7 @@ export const StockInView: React.FC = () => {
   // ==========================================
   const handleSingleMedicineSelect = (medId: string) => {
     setSelectedMedId(medId);
-    const medObj = medicines.find(m => m.id === medId);
+    const medObj = medicineById.get(medId);
     if (medObj) {
       const isPpn = (medObj.isPpnIncluded ?? true) && (medObj.ppnRate ?? 11) > 0;
       const tax = isPpn ? 'PPN' : 'NON_PPN';
@@ -880,7 +912,7 @@ export const StockInView: React.FC = () => {
 
   const handleSingleTaxToggle = (tax: 'PPN' | 'NON_PPN') => {
     setSingleTaxType(tax);
-    const medObj = medicines.find(m => m.id === selectedMedId);
+    const medObj = medicineById.get(selectedMedId);
     if (medObj) {
       const hpp = tax === 'PPN' 
         ? (medObj.purchasePriceIncPpn || medObj.purchasePrice || Math.round(medObj.price * 0.75))
@@ -913,7 +945,7 @@ export const StockInView: React.FC = () => {
       return;
     }
 
-    const targetMed = medicines.find(m => m.id === selectedMedId);
+    const targetMed = medicineById.get(selectedMedId);
     if (!targetMed) return;
 
     const mult = targetMed.unit === 'Lusin' ? 12 : (targetMed.unitMultiplier || 1);
@@ -1022,9 +1054,8 @@ export const StockInView: React.FC = () => {
       if (ppnList.length > 0) candidateMeds = ppnList;
     }
 
-    const unselectedMed = candidateMeds.find(
-      m => !bulkItems.some(item => item.medicineId === m.id)
-    ) || candidateMeds[0] || medicines[0];
+    const selectedMedicineIds = new Set(bulkItems.map(item => item.medicineId));
+    const unselectedMed = candidateMeds.find(m => !selectedMedicineIds.has(m.id)) || candidateMeds[0] || medicines[0];
 
     if (!unselectedMed) return;
 
@@ -1110,7 +1141,7 @@ export const StockInView: React.FC = () => {
     setBulkTaxTypeGlobal(tax);
     setBulkItems(prev =>
       prev.map(it => {
-        const medObj = medicines.find(m => m.id === it.medicineId);
+        const medObj = medicineById.get(it.medicineId);
         const hpp = tax === 'NON_PPN' ? (medObj?.purchasePriceNonPpn || it.purchasePrice) : (medObj?.purchasePriceIncPpn || it.purchasePrice);
         const sell = tax === 'NON_PPN' ? (medObj?.priceNonPpn || it.sellingPrice) : (medObj?.priceIncPpn || it.sellingPrice);
         return {
@@ -1138,7 +1169,7 @@ export const StockInView: React.FC = () => {
 
         // If medicineId changed, auto update default prices & tax type from master
         if (field === 'medicineId') {
-          const medObj = medicines.find(m => m.id === value);
+          const medObj = medicineById.get(value);
           if (medObj) {
             const isPpn = (medObj.isPpnIncluded ?? true) && (medObj.ppnRate ?? 11) > 0;
             const tax: 'PPN' | 'NON_PPN' = isPpn ? 'PPN' : 'NON_PPN';
@@ -1199,7 +1230,7 @@ export const StockInView: React.FC = () => {
     const fullBatchHeader = `[BULK RESTOCK] Distributor: ${bulkSupplier} | Faktur: ${bulkFakturNo} ${bulkNote ? '| ' + bulkNote : ''}`;
 
     const itemsToAdd = validItems.map(item => {
-      const targetMed = medicines.find(m => m.id === item.medicineId);
+      const targetMed = medicineById.get(item.medicineId);
       const mult = targetMed ? (targetMed.unit === 'Lusin' ? 12 : (targetMed.unitMultiplier || 1)) : 1;
       // Jumlah qty dihitung sebagai qty (pcs) langsung — tanpa konversi ×12 per lusin.
       const totalPcsAdded = Number(item.amount);
@@ -1273,7 +1304,7 @@ export const StockInView: React.FC = () => {
     let nonPpnItemCount = 0;
 
     bulkItems.forEach(it => {
-      const medObj = medicines.find(m => m.id === it.medicineId);
+      const medObj = medicineById.get(it.medicineId);
       const matchCategory = bulkCategoryFilter === 'all' || (medObj && medObj.category === bulkCategoryFilter);
       if (matchCategory) {
         if (it.taxType === 'PPN') ppnItemCount++;
@@ -1282,7 +1313,7 @@ export const StockInView: React.FC = () => {
     });
 
     const displayItems = bulkItems.filter(it => {
-      const medObj = medicines.find(m => m.id === it.medicineId);
+      const medObj = medicineById.get(it.medicineId);
       const matchCategory = bulkCategoryFilter === 'all' || (medObj && medObj.category === bulkCategoryFilter);
       if (!matchCategory) return false;
       if (bulkViewTaxFilter === 'PPN') return it.taxType === 'PPN';
@@ -1347,7 +1378,7 @@ export const StockInView: React.FC = () => {
       return;
     }
 
-    const targetMed = medicines.find(m => m.id === adjMedId);
+    const targetMed = medicineById.get(adjMedId);
     try {
       await adjustStock(adjMedId, Number(newStock), adjNote || 'Penyesuaian stok opnam');
     } catch (error) {
@@ -1373,7 +1404,7 @@ export const StockInView: React.FC = () => {
       [medId]: {
         ...prev[medId],
         physicalStock: val === '' ? '' : Math.max(0, Number(val)),
-        expectedRevision: prev[medId]?.dirty ? prev[medId].expectedRevision : medicines.find(m => m.id === medId)?.revision ?? 1,
+        expectedRevision: prev[medId]?.dirty ? prev[medId].expectedRevision : medicineById.get(medId)?.revision ?? 1,
         dirty: true,
       },
     }));
@@ -1385,7 +1416,7 @@ export const StockInView: React.FC = () => {
       [medId]: {
         ...prev[medId],
         note: noteVal,
-        expectedRevision: prev[medId]?.dirty ? prev[medId].expectedRevision : medicines.find(m => m.id === medId)?.revision ?? 1,
+        expectedRevision: prev[medId]?.dirty ? prev[medId].expectedRevision : medicineById.get(medId)?.revision ?? 1,
         dirty: true,
       },
     }));
@@ -1454,7 +1485,7 @@ export const StockInView: React.FC = () => {
           next[adj.medicineId] = {
             physicalStock: adj.newStock,
             note: '',
-            expectedRevision: (medicines.find(m => m.id === adj.medicineId)?.revision ?? 1) + 1,
+            expectedRevision: (medicineById.get(adj.medicineId)?.revision ?? 1) + 1,
             dirty: false,
           };
         }
@@ -1955,7 +1986,7 @@ export const StockInView: React.FC = () => {
                     ) : (
                       paginatedRestockHistory.map((sh, idx) => {
                         const isPpn = getHistoryIsPpn(sh);
-                        const med = medicines.find(m => m.id === sh.medicineId);
+                        const med = medicineById.get(sh.medicineId);
                         
                         const hpp = sh.purchasePrice !== undefined && sh.purchasePrice > 0
                           ? sh.purchasePrice
@@ -2119,10 +2150,10 @@ export const StockInView: React.FC = () => {
                       className="w-full bg-slate-800 text-white font-extrabold text-xs px-3.5 py-2 rounded-xl border border-slate-700 focus:outline-none focus:border-indigo-400 cursor-pointer shadow-inner"
                     >
                       <option key="all" value="all">
-                        ⚡ Semua Kategori ({medicines.filter(m => m.isActive).length} Obat)
+                        ⚡ Semua Kategori ({activeMedicineCounts.total} Obat)
                       </option>
                       {uniqueCategories.map(cat => {
-                        const count = medicines.filter(m => m.isActive && m.category === cat).length;
+                        const count = activeMedicineCounts.categories.get(cat) ?? 0;
                         return (
                           <option key={cat} value={cat}>
                             Kategori: {cat} ({count} Obat)
@@ -2139,7 +2170,7 @@ export const StockInView: React.FC = () => {
                     className="px-3.5 py-2 bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-extrabold text-xs rounded-xl transition-all cursor-pointer flex items-center justify-center gap-1.5 shadow-2xs shrink-0"
                   >
                     ⚡ Samakan Ke Stok Sistem ({
-                      medicines.filter(m => m.isActive && (opnameCategoryFilter === 'all' || m.category === opnameCategoryFilter)).length
+                      (opnameCategoryFilter === 'all' ? activeMedicineCounts.total : activeMedicineCounts.categories.get(opnameCategoryFilter) ?? 0)
                     } Obat)
                   </button>
                 </div>
@@ -2209,10 +2240,10 @@ export const StockInView: React.FC = () => {
                         onChange={e => setOpnameCategoryFilter(e.target.value)}
                         className="px-3 py-1.5 rounded-xl bg-slate-50 border border-slate-200 font-bold text-slate-800 focus:outline-none"
                       >
-                        <option key="all" value="all">Semua Kategori ({medicines.filter(m => m.isActive).length})</option>
+                        <option key="all" value="all">Semua Kategori ({activeMedicineCounts.total})</option>
                         {uniqueCategories.map(cat => (
                           <option key={cat} value={cat}>
-                            {cat} ({medicines.filter(m => m.isActive && m.category === cat).length})
+                            {cat} ({activeMedicineCounts.categories.get(cat) ?? 0})
                           </option>
                         ))}
                       </select>
@@ -2225,10 +2256,10 @@ export const StockInView: React.FC = () => {
                         onChange={e => setOpnameLocationFilter(e.target.value)}
                         className="px-3 py-1.5 rounded-xl bg-slate-50 border border-slate-200 font-bold text-slate-800 focus:outline-none"
                       >
-                        <option key="all" value="all">Semua Lokasi ({medicines.filter(m => m.isActive).length})</option>
+                        <option key="all" value="all">Semua Lokasi ({activeMedicineCounts.total})</option>
                         {uniqueLocations.map(loc => (
                           <option key={loc} value={loc}>
-                            {loc} ({medicines.filter(m => m.isActive && m.location === loc).length})
+                            {loc} ({activeMedicineCounts.locations.get(loc) ?? 0})
                           </option>
                         ))}
                       </select>
@@ -2290,7 +2321,7 @@ export const StockInView: React.FC = () => {
                             : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
                         }`}
                       >
-                        Semua ({medicines.filter(m => m.isActive).length})
+                        Semua ({activeMedicineCounts.total})
                       </button>
                       <button
                         type="button"
@@ -2301,7 +2332,7 @@ export const StockInView: React.FC = () => {
                             : 'bg-emerald-50 text-emerald-900 border-emerald-200 hover:bg-emerald-100'
                         }`}
                       >
-                        💊 Obat ({medicines.filter(m => m.isActive && (m.itemType || 'obat') === 'obat').length})
+                        💊 Obat ({activeMedicineCounts.medicineItems})
                       </button>
                       <button
                         type="button"
@@ -2312,7 +2343,7 @@ export const StockInView: React.FC = () => {
                             : 'bg-purple-50 text-purple-900 border-purple-200 hover:bg-purple-100'
                         }`}
                       >
-                        🛍️ Non-Obat ({medicines.filter(m => m.isActive && m.itemType === 'non_obat').length})
+                        🛍️ Non-Obat ({activeMedicineCounts.nonMedicineItems})
                       </button>
                     </div>
 
@@ -2731,7 +2762,7 @@ export const StockInView: React.FC = () => {
 
             <div className="max-h-60 overflow-y-auto border border-slate-200 rounded-xl divide-y divide-slate-100 text-xs">
               {opnameConfirmModal.itemsToAdjust.map(item => {
-                const med = medicines.find(m => m.id === item.medicineId);
+                const med = medicineById.get(item.medicineId);
                 const isPpn = med ? ((med.isPpnIncluded ?? true) && (med.ppnRate ?? 11) > 0) : true;
 
                 return (
@@ -3061,10 +3092,10 @@ export const StockInView: React.FC = () => {
                   type="button"
                   onClick={() => {
                     setModalItemType('obat');
+                    setModalMedicineSearch('');
+                    setShowModalMedicineOptions(false);
                     const firstMed = medicines.find(m => m.id && m.isActive && ((m.itemType || 'obat') === 'obat'));
-                    if (firstMed) {
-                      handleModalMedSelect(firstMed.id);
-                    }
+                    void handleModalMedSelect(firstMed?.id || '');
                   }}
                   className={`flex-1 py-2 rounded-lg font-extrabold text-sm transition-all flex items-center justify-center gap-1.5 ${
                     modalItemType === 'obat' ? 'bg-emerald-600 text-white shadow-2xs' : 'text-slate-600 hover:text-slate-900'
@@ -3076,10 +3107,10 @@ export const StockInView: React.FC = () => {
                   type="button"
                   onClick={() => {
                     setModalItemType('non_obat');
+                    setModalMedicineSearch('');
+                    setShowModalMedicineOptions(false);
                     const firstNonMed = medicines.find(m => m.id && m.isActive && m.itemType === 'non_obat');
-                    if (firstNonMed) {
-                      handleModalMedSelect(firstNonMed.id);
-                    }
+                    void handleModalMedSelect(firstNonMed?.id || '');
                   }}
                   className={`flex-1 py-2 rounded-lg font-extrabold text-sm transition-all flex items-center justify-center gap-1.5 ${
                     modalItemType === 'non_obat' ? 'bg-purple-600 text-white shadow-2xs' : 'text-slate-600 hover:text-slate-900'
@@ -3094,36 +3125,68 @@ export const StockInView: React.FC = () => {
                 <label className="block font-extrabold text-slate-700 mb-1">
                   Pilih Sediaan {modalItemType === 'obat' ? 'Obat' : 'Non-Obat'} <span className="text-rose-500">*</span>
                 </label>
-                <select
-                  value={modalMedId}
-                  onChange={e => handleModalMedSelect(e.target.value)}
-                    className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 border border-slate-200 text-sm font-extrabold text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500 cursor-pointer"
-                >
-                  <option key="" value="">-- Pilih Sediaan Barang --</option>
-                  {medicines
-                    .filter(m => {
-                      if (!m.id || !m.isActive) return false;
-                      if (modalItemType === 'obat') {
-                        return (m.itemType || 'obat') === 'obat';
-                      } else {
-                        return m.itemType === 'non_obat';
-                      }
-                    })
-                    .map(m => {
-                      const hpp = m.purchasePrice || (m.price > 0 ? Math.round(m.price * 0.75) : 0);
-                      const bhp = m.bhpAmount || 0;
-                      const totalCost = hpp + bhp;
-                      const itemMargin = m.marginPct !== undefined && m.marginPct !== null
-                        ? m.marginPct
-                        : (totalCost > 0 && m.price > 0 ? Math.round(((m.price - totalCost) / totalCost) * 10000) / 100 : 20);
-
-                      return (
-                        <option key={m.id} value={m.id}>
-                          {m.name} ({m.code}) — Margin: {itemMargin}% | Stok: {formatStockDisplay(m.stock, m.unit, m.unitMultiplier, m.units)}
-                        </option>
-                      );
-                    })}
-                </select>
+                <div className="relative" onBlur={event => {
+                  const nextTarget = event.relatedTarget as Node | null;
+                  if (!nextTarget || !event.currentTarget.contains(nextTarget)) setShowModalMedicineOptions(false);
+                }}>
+                  <input
+                    type="search"
+                    value={modalMedicineSearch}
+                    onChange={event => { setModalMedicineSearch(event.currentTarget.value); setShowModalMedicineOptions(true); }}
+                    onFocus={() => setShowModalMedicineOptions(true)}
+                    aria-label="Cari sediaan berdasarkan nama atau kode"
+                    placeholder="Cari nama atau kode barang..."
+                    className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 border border-slate-200 text-sm font-extrabold text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500"
+                  />
+                  {showModalMedicineOptions && <div role="listbox" className="absolute z-30 mt-1 max-h-56 w-full overflow-y-auto rounded-xl border border-slate-200 bg-white p-1 shadow-xl">
+                    {modalMedicineOptions.map(medicine => (
+                      <button
+                        key={medicine.id}
+                        type="button"
+                        role="option"
+                        aria-selected={medicine.id === modalMedId}
+                        onPointerDown={event => {
+                          event.preventDefault();
+                          void handleModalMedSelect(medicine.id);
+                          setModalMedicineSearch('');
+                          setShowModalMedicineOptions(false);
+                        }}
+                        className={`block w-full rounded-lg px-3 py-2 text-left text-xs hover:bg-emerald-50 ${medicine.id === modalMedId ? 'bg-emerald-50 font-extrabold' : 'font-semibold'}`}
+                      >
+                        <span className="flex items-center justify-between gap-2">
+                          <span className="truncate">{medicine.name}</span>
+                          <span className={`shrink-0 rounded-md px-1.5 py-0.5 text-[9px] font-extrabold ${((medicine.itemType || 'obat') === 'obat') ? 'bg-emerald-100 text-emerald-800' : 'bg-purple-100 text-purple-800'}`}>
+                            {(medicine.itemType || 'obat') === 'obat' ? 'OBAT' : 'NON-OBAT'}
+                          </span>
+                        </span>
+                        <span className="mt-0.5 block text-[10px] text-slate-600">Kode: {medicine.code} · Kategori: {medicine.category}</span>
+                        <span className="block text-[10px] text-slate-500">Stok: {formatStockDisplay(medicine.stock, medicine.unit, medicine.unitMultiplier, medicine.units)} · Kedaluwarsa: {formatDate(medicine.expiredDate)}</span>
+                      </button>
+                    ))}
+                    {!modalMedicineOptions.length && <span className="block px-3 py-2 text-xs text-slate-400">Barang tidak ditemukan.</span>}
+                  </div>}
+                </div>
+                {selectedModalMedicine ? (
+                  <div className={`mt-2 rounded-xl border p-3 ${modalItemType === 'obat' ? 'border-emerald-200 bg-emerald-50/80' : 'border-purple-200 bg-purple-50/80'}`}>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className={`rounded-full px-2 py-1 text-[10px] font-extrabold uppercase tracking-wide ${modalItemType === 'obat' ? 'bg-emerald-200 text-emerald-900' : 'bg-purple-200 text-purple-900'}`}>
+                        {modalItemType === 'obat' ? 'Sediaan Obat' : 'Barang Non-Obat'}
+                      </span>
+                      <span className="font-extrabold text-slate-900">{selectedModalMedicine.name}</span>
+                      <span className="rounded-md bg-white/80 px-2 py-1 font-mono text-[11px] font-bold text-slate-700">Kode {selectedModalMedicine.code}</span>
+                    </div>
+                    <div className="mt-2 grid grid-cols-2 gap-x-4 gap-y-1 text-[11px] text-slate-700 sm:grid-cols-4">
+                      <span><strong>Kategori:</strong> {selectedModalMedicine.category}</span>
+                      <span><strong>Stok saat ini:</strong> {formatStockDisplay(selectedModalMedicine.stock, selectedModalMedicine.unit, selectedModalMedicine.unitMultiplier, selectedModalMedicine.units)}</span>
+                      <span><strong>Kedaluwarsa saat ini:</strong> {formatDate(selectedModalMedicine.expiredDate)}</span>
+                      <span><strong>No. batch:</strong> {selectedModalMedicine.noBatch || 'Belum diisi'}</span>
+                    </div>
+                  </div>
+                ) : (
+                  <p className="mt-2 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-xs font-semibold text-amber-800">
+                    Belum ada {modalItemType === 'obat' ? 'sediaan obat' : 'barang non-obat'} yang dipilih. Pilih item dari daftar sebelum menyimpan stok.
+                  </p>
+                )}
                 {modalDetailsLoading && <p className="mt-1 text-xs font-semibold text-emerald-700">Memuat satuan dan profil harga barang...</p>}
               </div>
 
@@ -3197,13 +3260,15 @@ export const StockInView: React.FC = () => {
                 </div>
 
                 <div>
-                  <label className="block font-bold text-slate-700 mb-1">Tgl Kedaluwarsa (Expired)</label>
+                  <label className="block font-bold text-slate-700 mb-1">Tgl Kedaluwarsa Stok Masuk</label>
                   <input
                     type="date"
                     value={modalExpiredDate}
+                    disabled={modalDetailsLoading || !modalMedId}
                     onChange={e => setModalExpiredDate(e.target.value)}
-                    className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 border border-slate-200 font-semibold focus:outline-none focus:border-emerald-500"
+                    className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 border border-slate-200 font-semibold focus:outline-none focus:border-emerald-500 disabled:cursor-not-allowed disabled:opacity-60"
                   />
+                  <p className="mt-1 text-[11px] text-slate-500">Tanggal ini akan memperbarui tanggal kedaluwarsa pada data barang saat stok disimpan. Kosongkan bila tidak berlaku.</p>
                 </div>
               </div>
                <p className="rounded-xl bg-emerald-50 border border-emerald-200 px-3 py-2 text-xs font-semibold text-emerald-800">
@@ -3430,7 +3495,7 @@ export const StockInView: React.FC = () => {
 
                 <button
                   type="submit"
-                  disabled={modalDetailsLoading}
+                  disabled={modalDetailsLoading || !modalMedId}
                   className="px-6 py-2.5 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white font-extrabold rounded-xl shadow-md transition-all flex items-center gap-2 cursor-pointer"
                 >
                   <CheckCircle2 className="w-4 h-4" />

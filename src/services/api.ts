@@ -208,7 +208,7 @@ export function updateMedicine(id: string, m: Partial<Medicine>): Promise<Medici
 export interface InventoryOperationResult {
   operationId: string;
   committedAt: string;
-  movements: Array<{ medicineId: string; amount: number; prevStock: number; newStock: number; revision?: number; stockHistoryId?: string }>;
+  movements: Array<{ medicineId: string; amount: number; prevStock: number; newStock: number; revision?: number; stockHistoryId?: string; expiredDate?: string }>;
 }
 
 export function receiveInventory(items: Array<Record<string, unknown>>, key = 'receipt', reference?: unknown): Promise<InventoryOperationResult> {
@@ -314,24 +314,11 @@ export interface TransactionPage {
   page: number;
   pageSize: number;
   summary: { total_sales: number; prescription_sales: number; total_ppn: number; total_non_ppn: number; completed_count: number; prescription_count: number; cancelled_count: number };
-  cashiers: string[];
 }
 
 export function getTransactionPage(filters: Record<string, string | number>): Promise<TransactionPage> {
   const query = new URLSearchParams(Object.entries(filters).map(([key, value]) => [key, String(value)]));
   return apiFetch<TransactionPage>(`/api/transactions/page?${query.toString()}`);
-}
-
-export async function getTransactionRange(filters: Record<string, string | number>): Promise<Transaction[]> {
-  const pageSize = 100;
-  const firstPage = await getTransactionPage({ ...filters, page: 1, pageSize });
-  const rows = [...firstPage.rows];
-  const pages = Math.ceil(firstPage.total / pageSize);
-  for (let page = 2; page <= pages; page++) {
-    const next = await getTransactionPage({ ...filters, page, pageSize });
-    rows.push(...next.rows);
-  }
-  return rows;
 }
 
 export interface ReportDataSnapshot {
@@ -343,8 +330,8 @@ export interface ReportDataSnapshot {
   cashFlows: CashFlow[];
 }
 
-export function getReportDataSnapshot(from: string, to: string, includeStockHistory = true): Promise<ReportDataSnapshot> {
-  const query = new URLSearchParams({ from, to, history: includeStockHistory ? '1' : '0' });
+export function getReportDataSnapshot(from: string, to: string, includeStockHistory = true, status?: string): Promise<ReportDataSnapshot> {
+  const query = new URLSearchParams({ from, to, history: includeStockHistory ? '1' : '0', ...(status ? { status } : {}) });
   return apiFetch<ReportDataSnapshot>(`/api/reports/snapshot?${query.toString()}`);
 }
 

@@ -77,6 +77,16 @@ export const FinancesView: React.FC = () => {
     currentUser,
   } = useApp();
 
+  const medicineLookups = useMemo(() => {
+    const byId = new Map(medicines.map(medicine => [medicine.id, medicine]));
+    const byName = new Map<string, (typeof medicines)[number]>();
+    medicines.forEach(medicine => { if (!byName.has(medicine.name)) byName.set(medicine.name, medicine); });
+    return { byId, byName };
+  }, [medicines]);
+  const findMedicine = (item: { medicineId?: string; medicineName?: string }) =>
+    (item.medicineId ? medicineLookups.byId.get(item.medicineId) : undefined) ??
+    (item.medicineName ? medicineLookups.byName.get(item.medicineName) : undefined);
+
   const savedAuditFilters = loadAuditFilterState();
   const financeToday = getWIBDateString();
   const financeFirstDay = `${financeToday.slice(0, 8)}01`;
@@ -125,7 +135,7 @@ export const FinancesView: React.FC = () => {
   const getTransactionPriceTypeLabels = (transaction: Transaction) => uniqueLabels(
     transaction.items.map(item => transactionItemPriceTypeLabel(
       item,
-      medicines.find(m => m.id === item.medicineId || m.name === item.medicineName),
+      findMedicine(item),
     )),
   );
 
@@ -256,7 +266,7 @@ export const FinancesView: React.FC = () => {
   const getTrxObatTotal = (t: any) => {
     return (t.items || [])
       .filter((i: any) => {
-        const med = medicines.find(m => m.id === i.medicineId);
+        const med = findMedicine(i);
         return (i.itemType || med?.itemType || 'obat') !== 'non_obat';
       })
       .reduce((sum: number, i: any) => sum + i.subtotal, 0);
@@ -265,7 +275,7 @@ export const FinancesView: React.FC = () => {
   const getTrxNonObatTotal = (t: any) => {
     return (t.items || [])
       .filter((i: any) => {
-        const med = medicines.find(m => m.id === i.medicineId);
+        const med = findMedicine(i);
         return (i.itemType || med?.itemType) === 'non_obat';
       })
       .reduce((sum: number, i: any) => sum + i.subtotal, 0);
@@ -274,11 +284,11 @@ export const FinancesView: React.FC = () => {
   const getTrxObatCost = (t: any) => {
     return (t.items || [])
       .filter((i: any) => {
-        const med = medicines.find(m => m.id === i.medicineId);
+        const med = findMedicine(i);
         return (i.itemType || med?.itemType || 'obat') !== 'non_obat';
       })
       .reduce((sum: number, i: any) => {
-        const med = medicines.find(m => m.id === i.medicineId);
+        const med = findMedicine(i);
         return sum + transactionItemCost(i, med);
       }, 0);
   };
@@ -286,11 +296,11 @@ export const FinancesView: React.FC = () => {
   const getTrxNonObatCost = (t: any) => {
     return (t.items || [])
       .filter((i: any) => {
-        const med = medicines.find(m => m.id === i.medicineId);
+        const med = findMedicine(i);
         return (i.itemType || med?.itemType) === 'non_obat';
       })
       .reduce((sum: number, i: any) => {
-        const med = medicines.find(m => m.id === i.medicineId);
+        const med = findMedicine(i);
         return sum + transactionItemCost(i, med);
       }, 0);
   };
@@ -431,7 +441,7 @@ export const FinancesView: React.FC = () => {
     const medProfitMap: { [packageKey: string]: { id: string; name: string; packageLabel: string; displayLabel: string; baseQuantity: number; baseUnit: string; qty: number; sales: number; hpp: number; profit: number; customerLabels: string[]; priceTypeLabels: string[] } } = {};
     filteredTransactions.forEach(trx => {
       trx.items.forEach(item => {
-        const med = medicines.find(m => m.id === item.medicineId);
+        const med = findMedicine(item);
         const name = item.medicineName || med?.name || 'Obat';
         const packageLabel = transactionItemPackageLabel(item);
         const itemSales = item.subtotal;
@@ -1925,7 +1935,7 @@ export const FinancesView: React.FC = () => {
                                         <p className="font-bold text-slate-700 text-[11px] uppercase tracking-wider">Rincian Obat Terjual Pada Nota #{transactionLabels.get(trx.id) || trx.id}</p>
                                         <div className="divide-y divide-slate-100">
                                           {trx.items.map((it, idx) => {
-                                            const med = medicines.find(m => m.id === it.medicineId);
+                                            const med = findMedicine(it);
                                             const lineHPP = transactionItemCost(it, med);
                                             const lineProfit = it.subtotal - lineHPP;
                                             return (

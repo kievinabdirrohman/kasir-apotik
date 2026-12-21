@@ -8,7 +8,7 @@ import { medicineBaseUnitName, transactionItemBaseDisplayLabel, transactionItemB
 import { buildAuditExportModel, loadAuditFilterState, updateAuditFilterState, type AuditBookDateRange, type AuditExportScope } from '../utils/reportExport';
 import { downloadAuditPdf } from '../utils/reportPdf';
 import type { Transaction } from '../types';
-import { getReportDataSnapshot, getStockHistoryPage, getTransactionPage, getTransactionRange, type StockHistoryPage, type TransactionPage } from '../services/api';
+import { getReportDataSnapshot, getStockHistoryPage, getTransactionPage, type StockHistoryPage, type TransactionPage } from '../services/api';
 import {
   FileSpreadsheet,
   Printer,
@@ -82,6 +82,18 @@ export const ReportsView: React.FC<ReportsViewProps> = ({ initialTab = 'penjuala
     setIsReceiptModalOpen,
   } = useApp();
 
+  const medicineLookups = useMemo(() => {
+    const byId = new Map(medicines.map(medicine => [medicine.id, medicine]));
+    const byCode = new Map(medicines.map(medicine => [medicine.code, medicine]));
+    const byName = new Map<string, (typeof medicines)[number]>();
+    medicines.forEach(medicine => { if (!byName.has(medicine.name)) byName.set(medicine.name, medicine); });
+    return { byId, byCode, byName };
+  }, [medicines]);
+  const findMedicine = (item: { medicineId?: string; medicineCode?: string; medicineName?: string }) =>
+    (item.medicineId ? medicineLookups.byId.get(item.medicineId) : undefined) ??
+    (item.medicineCode ? medicineLookups.byCode.get(item.medicineCode) : undefined) ??
+    (item.medicineName ? medicineLookups.byName.get(item.medicineName) : undefined);
+
   const todayStr = getWIBDateString();
   const savedAuditFilters = loadAuditFilterState();
 
@@ -89,23 +101,9 @@ export const ReportsView: React.FC<ReportsViewProps> = ({ initialTab = 'penjuala
   const getTransactionPriceTypeLabels = (transaction: (typeof transactions)[number]) => uniqueLabels(
     transaction.items.map(item => transactionItemPriceTypeLabel(
       item,
-      medicines.find(m => m.id === item.medicineId || m.name === item.medicineName),
+      findMedicine(item),
     )),
   );
-  const getMedicineTransactions = (medicine: (typeof medicines)[number]) => transactions.filter(
-    transaction => transaction.status === 'Selesai' && transaction.items.some(
-      item => item.medicineId === medicine.id || item.medicineName === medicine.name,
-    ),
-  );
-  const getMedicineCustomerLabels = (medicine: (typeof medicines)[number]) => uniqueLabels(
-    getMedicineTransactions(medicine).map(formatTransactionCustomer),
-  );
-  const getMedicinePriceTypeLabels = (medicine: (typeof medicines)[number]) => uniqueLabels(
-    getMedicineTransactions(medicine).flatMap(transaction => transaction.items
-      .filter(item => item.medicineId === medicine.id || item.medicineName === medicine.name)
-      .map(item => transactionItemPriceTypeLabel(item, medicine))),
-  );
-
   const [activeReportTab, setActiveReportTab] = useState<ReportTabType>(initialTab);
 
   useEffect(() => {
@@ -151,6 +149,92 @@ export const ReportsView: React.FC<ReportsViewProps> = ({ initialTab = 'penjuala
   const [medicineHistoryPageData, setMedicineHistoryPageData] = useState<StockHistoryPage | null>(null);
   const [medicineDetailLoadError, setMedicineDetailLoadError] = useState<string | null>(null);
 
+  const { customerTransactionsById, customerTotals, doctorTransactionsById, doctorTotals, medicineLabelsById } = useMemo(() => {
+    const customersById = new Map(customers.map(customer => [customer.id, customer]));
+    const customersByMember = new Map(customers.filter(customer => customer.memberNo).map(customer => [customer.memberNo, customer]));
+    const customersByName = new Map<string, (typeof customers)[number][]>();
+    customers.forEach(customer => {
+      const name = customer.name.toLowerCase();
+      const rows = customersByName.get(name) ?? [];
+      rows.push(customer);
+      customersByName.set(name, rows);
+    });
+    const doctorsById = new Map(doctors.map(doctor => [doctor.id, doctor]));
+    const doctorsByName = new Map<string, (typeof doctors)[number][]>();
+    doctors.forEach(doctor => {
+      const name = doctor.name.toLowerCase();
+      const rows = doctorsByName.get(name) ?? [];
+      rows.push(doctor);
+      doctorsByName.set(name, rows);
+    });
+    const medicinesById = new Map(medicines.map(medicine => [medicine.id, medicine]));
+    const medicinesByName = new Map<string, (typeof medicines)[number][]>();
+    medicines.forEach(medicine => {
+      const name = medicine.name.toLowerCase();
+      const rows = medicinesByName.get(name) ?? [];
+      rows.push(medicine);
+      medicinesByName.set(name, rows);
+    });
+    const customerTransactionsById = new Map<string, Transaction[]>();
+    const customerTotals = new Map<string, { count: number; spent: number }>();
+    const doctorTransactionsById = new Map<string, Transaction[]>();
+    const doctorTotals = new Map<string, { count: number; spent: number }>();
+    const medicineLabelsById = new Map<string, { customerLabels: Set<string>; priceTypeLabels: Set<string> }>();
+    const addTransaction = (customer: (typeof customers)[number], transaction: Transaction) => {
+      const rows = customerTransactionsById.get(customer.id) ?? [];
+      rows.push(transaction);
+      customerTransactionsById.set(customer.id, rows);
+      const total = customerTotals.get(customer.id) ?? { count: 0, spent: 0 };
+      total.count++;
+      total.spent += transaction.totalAmount;
+      customerTotals.set(customer.id, total);
+    };
+    const addDoctorTransaction = (doctor: (typeof doctors)[number], transaction: Transaction) => {
+      const rows = doctorTransactionsById.get(doctor.id) ?? [];
+      rows.push(transaction);
+      doctorTransactionsById.set(doctor.id, rows);
+      const total = doctorTotals.get(doctor.id) ?? { count: 0, spent: 0 };
+      total.count++;
+      total.spent += transaction.totalAmount;
+      doctorTotals.set(doctor.id, total);
+    };
+    transactions.forEach(transaction => {
+      if (transaction.status !== 'Selesai') return;
+      const matchedCustomers = new Set<(typeof customers)[number]>();
+      const customerById = transaction.customerId ? customersById.get(transaction.customerId) : undefined;
+      const customerByMember = transaction.customerMemberNo ? customersByMember.get(transaction.customerMemberNo) : undefined;
+      if (customerById) matchedCustomers.add(customerById);
+      if (customerByMember) matchedCustomers.add(customerByMember);
+      if (transaction.customerName) customersByName.get(transaction.customerName.toLowerCase())?.forEach(customer => matchedCustomers.add(customer));
+      matchedCustomers.forEach(customer => addTransaction(customer, transaction));
+
+      const matchedDoctors = new Set<(typeof doctors)[number]>();
+      const doctorById = transaction.doctorId ? doctorsById.get(transaction.doctorId) : undefined;
+      if (doctorById) matchedDoctors.add(doctorById);
+      if (transaction.doctorName) doctorsByName.get(transaction.doctorName.toLowerCase())?.forEach(doctor => matchedDoctors.add(doctor));
+      matchedDoctors.forEach(doctor => addDoctorTransaction(doctor, transaction));
+
+      const customerLabel = formatTransactionCustomer(transaction);
+      transaction.items.forEach(item => {
+        const matchedMedicines = new Set<(typeof medicines)[number]>();
+        const medicineById = item.medicineId ? medicinesById.get(item.medicineId) : undefined;
+        if (medicineById) matchedMedicines.add(medicineById);
+        if (item.medicineName) medicinesByName.get(item.medicineName.toLowerCase())?.forEach(medicine => matchedMedicines.add(medicine));
+        matchedMedicines.forEach(medicine => {
+          const labels = medicineLabelsById.get(medicine.id) ?? { customerLabels: new Set<string>(), priceTypeLabels: new Set<string>() };
+          if (customerLabel) labels.customerLabels.add(customerLabel);
+          const priceTypeLabel = transactionItemPriceTypeLabel(item, medicine);
+          if (priceTypeLabel) labels.priceTypeLabels.add(priceTypeLabel);
+          medicineLabelsById.set(medicine.id, labels);
+        });
+      });
+    });
+    return { customerTransactionsById, customerTotals, doctorTransactionsById, doctorTotals, medicineLabelsById };
+  }, [customers, doctors, medicines, transactions]);
+
+  const getMedicineCustomerLabels = (medicine: (typeof medicines)[number]) => Array.from(medicineLabelsById.get(medicine.id)?.customerLabels ?? []);
+  const getMedicinePriceTypeLabels = (medicine: (typeof medicines)[number]) => Array.from(medicineLabelsById.get(medicine.id)?.priceTypeLabels ?? []);
+
   // Pagination States
   const [penjualanPage, setPenjualanPage] = useState(1);
   const [customerPage, setCustomerPage] = useState(1);
@@ -194,8 +278,8 @@ export const ReportsView: React.FC<ReportsViewProps> = ({ initialTab = 'penjuala
     setTransactionsLoading(true);
     setTransactionsError(null);
     setTransactions([]);
-    getTransactionRange({ from: startDate, to: endDate, status: 'Selesai' })
-      .then(rows => { if (active) setTransactions(rows); })
+    getReportDataSnapshot(startDate, endDate, false, 'Selesai')
+      .then(snapshot => { if (active) setTransactions(snapshot.transactions); })
       .catch(error => { if (active) setTransactionsError(error instanceof Error ? error.message : String(error)); })
       .finally(() => { if (active) setTransactionsLoading(false); });
     return () => { active = false; };
@@ -392,8 +476,6 @@ export const ReportsView: React.FC<ReportsViewProps> = ({ initialTab = 'penjuala
 
 
   // Options for Dropdowns
-  const cashierOptions = Array.from(new Set(transactions.map(t => t.cashierName).filter(Boolean)));
-  const doctorOptions = Array.from(new Set(doctors.map(d => d.name).filter(Boolean)));
   const categoryOptions = Array.from(new Set(medicines.map(m => m.category).filter(Boolean)));
 
   // Filter Sales Transactions based on period, advance filters, and search query
@@ -501,9 +583,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({ initialTab = 'penjuala
   filteredSalesTransactions.forEach(t => {
     t.items.forEach(item => {
       // Find matching medicine to check category
-      const matchedMed = medicines.find(
-        m => m.id === item.medicineId || m.code === item.medicineCode || m.name === item.medicineName
-      );
+      const matchedMed = findMedicine(item);
 
       if (categoryFilter !== 'all' && matchedMed && matchedMed.category !== categoryFilter) {
         return;
@@ -580,16 +660,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({ initialTab = 'penjuala
   });
 
   // Helper to get real completed transactions for a customer
-  const getCustomerTransactions = (cust?: { id?: string; memberNo?: string; name: string }) => {
-    if (!cust) return [];
-    return transactions.filter(t => {
-      if (t.status !== 'Selesai') return false;
-      if (cust.id && t.customerId === cust.id) return true;
-      if (cust.memberNo && t.customerMemberNo === cust.memberNo) return true;
-      if (cust.name && t.customerName && t.customerName.toLowerCase() === cust.name.toLowerCase()) return true;
-      return false;
-    });
-  };
+  const getCustomerTransactions = (cust?: { id?: string }) => cust ? customerTransactionsById.get(cust.id || '') ?? [] : [];
 
   // Filtered Customer Report List
   const filteredReportCustomers = customers
@@ -605,34 +676,20 @@ export const ReportsView: React.FC<ReportsViewProps> = ({ initialTab = 'penjuala
       return true;
     })
     .sort((a, b) => {
-      const spentA = getCustomerTransactions(a).reduce((s, t) => s + t.totalAmount, 0);
-      const spentB = getCustomerTransactions(b).reduce((s, t) => s + t.totalAmount, 0);
+      const spentA = customerTotals.get(a.id)?.spent ?? 0;
+      const spentB = customerTotals.get(b.id)?.spent ?? 0;
       if (spentB !== spentA) return spentB - spentA;
       return a.name.localeCompare(b.name);
     });
 
   // Aggregates for Customer Report
   const totalCustomerCount = filteredReportCustomers.length;
-  const totalCustomerSpentSum = filteredReportCustomers.reduce((sum, c) => {
-    const custTrxs = getCustomerTransactions(c);
-    return sum + custTrxs.reduce((s, t) => s + t.totalAmount, 0);
-  }, 0);
-  const totalCustomerTrxSum = filteredReportCustomers.reduce((sum, c) => {
-    const custTrxs = getCustomerTransactions(c);
-    return sum + custTrxs.length;
-  }, 0);
+  const totalCustomerSpentSum = filteredReportCustomers.reduce((sum, c) => sum + (customerTotals.get(c.id)?.spent ?? 0), 0);
+  const totalCustomerTrxSum = filteredReportCustomers.reduce((sum, c) => sum + (customerTotals.get(c.id)?.count ?? 0), 0);
   const avgCustomerSpent = totalCustomerCount > 0 ? Math.round(totalCustomerSpentSum / totalCustomerCount) : 0;
 
   // Helper to get real completed transactions for a doctor
-  const getDoctorTransactions = (doc?: { id?: string; name: string }) => {
-    if (!doc) return [];
-    return transactions.filter(t => {
-      if (t.status !== 'Selesai') return false;
-      if (doc.id && t.doctorId === doc.id) return true;
-      if (doc.name && t.doctorName && t.doctorName.toLowerCase() === doc.name.toLowerCase()) return true;
-      return false;
-    });
-  };
+  const getDoctorTransactions = (doc?: { id?: string }) => doc ? doctorTransactionsById.get(doc.id || '') ?? [] : [];
 
   // Filtered Dokter Report List
   const filteredReportDoctors = doctors
@@ -642,24 +699,18 @@ export const ReportsView: React.FC<ReportsViewProps> = ({ initialTab = 'penjuala
       return d.name.toLowerCase().includes(q) || (d.phone || '').toLowerCase().includes(q);
     })
     .sort((a, b) => {
-      const trxsA = getDoctorTransactions(a);
-      const trxsB = getDoctorTransactions(b);
-      if (trxsB.length !== trxsA.length) return trxsB.length - trxsA.length;
-      const spentA = trxsA.reduce((s, t) => s + t.totalAmount, 0);
-      const spentB = trxsB.reduce((s, t) => s + t.totalAmount, 0);
+      const totalA = doctorTotals.get(a.id) ?? { count: 0, spent: 0 };
+      const totalB = doctorTotals.get(b.id) ?? { count: 0, spent: 0 };
+      if (totalB.count !== totalA.count) return totalB.count - totalA.count;
+      const spentA = totalA.spent;
+      const spentB = totalB.spent;
       return spentB - spentA;
     });
 
   // Aggregates for Dokter Report
   const totalDoctorCount = filteredReportDoctors.length;
-  const totalDoctorTrxSum = filteredReportDoctors.reduce((sum, d) => {
-    const docTrxs = getDoctorTransactions(d);
-    return sum + docTrxs.length;
-  }, 0);
-  const totalDoctorSpentSum = filteredReportDoctors.reduce((sum, d) => {
-    const docTrxs = getDoctorTransactions(d);
-    return sum + docTrxs.reduce((s, t) => s + t.totalAmount, 0);
-  }, 0);
+  const totalDoctorTrxSum = filteredReportDoctors.reduce((sum, d) => sum + (doctorTotals.get(d.id)?.count ?? 0), 0);
+  const totalDoctorSpentSum = filteredReportDoctors.reduce((sum, d) => sum + (doctorTotals.get(d.id)?.spent ?? 0), 0);
   const avgDoctorTrx = totalDoctorCount > 0 ? (totalDoctorTrxSum / totalDoctorCount).toFixed(1) : '0';
 
   // Filtered Stok Report List
@@ -1040,18 +1091,14 @@ export const ReportsView: React.FC<ReportsViewProps> = ({ initialTab = 'penjuala
                     <label className="block text-[10px] font-bold text-slate-500 mb-1">
                       Petugas Kasir
                     </label>
-                    <select
-                      value={cashierFilter}
-                      onChange={e => setCashierFilter(e.target.value)}
+                    <input
+                      type="search"
+                      value={cashierFilter === 'all' ? '' : cashierFilter}
+                      onChange={e => setCashierFilter(e.target.value || 'all')}
+                      placeholder="Semua kasir"
+                      aria-label="Filter nama kasir"
                       className="w-full px-3 py-1.5 rounded-xl bg-white border border-slate-200 font-medium text-slate-800 focus:outline-none"
-                    >
-                      <option key="all" value="all">Semua Kasir</option>
-                      {cashierOptions.map(c => (
-                        <option key={c} value={c}>
-                          {c}
-                        </option>
-                      ))}
-                    </select>
+                    />
                   </div>
 
                   {/* Dokter Rujukan */}
@@ -1059,18 +1106,14 @@ export const ReportsView: React.FC<ReportsViewProps> = ({ initialTab = 'penjuala
                     <label className="block text-[10px] font-bold text-slate-500 mb-1">
                       Dokter Rujukan
                     </label>
-                    <select
-                      value={doctorFilter}
-                      onChange={e => setDoctorFilter(e.target.value)}
+                    <input
+                      type="search"
+                      value={doctorFilter === 'all' ? '' : doctorFilter}
+                      onChange={e => setDoctorFilter(e.target.value || 'all')}
+                      placeholder="Semua dokter"
+                      aria-label="Filter nama dokter"
                       className="w-full px-3 py-1.5 rounded-xl bg-white border border-slate-200 font-medium text-slate-800 focus:outline-none"
-                    >
-                      <option key="all" value="all">Semua Dokter</option>
-                      {doctorOptions.map(d => (
-                        <option key={d} value={d}>
-                          {d}
-                        </option>
-                      ))}
-                    </select>
+                    />
                   </div>
 
                   {/* Tipe Customer */}
@@ -1429,7 +1472,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({ initialTab = 'penjuala
                         <div className="flex justify-end pt-1">
                           <button
                             onClick={() => {
-                              const med = medicines.find(m => m.code === p.code || m.name === p.name);
+                              const med = findMedicine({ medicineCode: p.code, medicineName: p.name });
                               if (med) setSelectedMedicineDetail(med);
                             }}
                             className="px-2.5 py-1 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 font-bold rounded-lg flex items-center gap-1 text-[11px] border border-emerald-200"
@@ -1496,7 +1539,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({ initialTab = 'penjuala
                             <td className="py-2.5 px-4 text-center">
                               <button
                                 onClick={() => {
-                                  const med = medicines.find(m => m.code === p.code || m.name === p.name);
+                                  const med = findMedicine({ medicineCode: p.code, medicineName: p.name });
                                   if (med) setSelectedMedicineDetail(med);
                                 }}
                                 className="px-2.5 py-1 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 font-bold rounded-lg inline-flex items-center gap-1 text-xs border border-emerald-200"
@@ -1847,8 +1890,8 @@ export const ReportsView: React.FC<ReportsViewProps> = ({ initialTab = 'penjuala
                                     </span>
                                     <span className="font-mono text-slate-600 text-[10px]">
                                       {transactionItemDisplayLabel(item)} @ {formatRupiah(transactionItemSalePrice(item))} = <strong>{formatRupiah(item.subtotal)}</strong>
-                                      <span className="block text-[9px] text-slate-400">{transactionItemBaseDisplayLabel(item, medicines.find(m => m.id === item.medicineId || m.name === item.medicineName))}</span>
-                                      <span className="block text-[9px] text-indigo-600">{transactionItemPriceTypeLabel(item, medicines.find(m => m.id === item.medicineId || m.name === item.medicineName))}</span>
+                                      <span className="block text-[9px] text-slate-400">{transactionItemBaseDisplayLabel(item, findMedicine(item))}</span>
+                                      <span className="block text-[9px] text-indigo-600">{transactionItemPriceTypeLabel(item, findMedicine(item))}</span>
                                     </span>
                                   </div>
                                 ))}
@@ -2048,8 +2091,8 @@ export const ReportsView: React.FC<ReportsViewProps> = ({ initialTab = 'penjuala
                                     </span>
                                     <span className="font-mono text-slate-600 text-[10px]">
                                       {transactionItemDisplayLabel(item)} @ {formatRupiah(transactionItemSalePrice(item))} = <strong>{formatRupiah(item.subtotal)}</strong>
-                                      <span className="block text-[9px] text-slate-400">{transactionItemBaseDisplayLabel(item, medicines.find(m => m.id === item.medicineId || m.name === item.medicineName))}</span>
-                                      <span className="block text-[9px] text-indigo-600">{transactionItemPriceTypeLabel(item, medicines.find(m => m.id === item.medicineId || m.name === item.medicineName))}</span>
+                                      <span className="block text-[9px] text-slate-400">{transactionItemBaseDisplayLabel(item, findMedicine(item))}</span>
+                                      <span className="block text-[9px] text-indigo-600">{transactionItemPriceTypeLabel(item, findMedicine(item))}</span>
                                     </span>
                                   </div>
                                 ))}
@@ -2625,7 +2668,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({ initialTab = 'penjuala
         basePeriodTrxs.forEach(t => {
           const trxIsPpn = isPpnTransaction(t);
           t.items.forEach(item => {
-            const medInfo = medicines.find(m => m.id === item.medicineId || m.name === item.medicineName);
+            const medInfo = findMedicine(item);
             const cat = medInfo?.category || 'Obat Bebas';
             const isObatItem = item.itemType === 'obat' || obatCategories.includes(cat) || (item.itemType !== 'non_obat' && !['Barang Umum', 'Perawatan & Kosmetik', 'Makanan & Minuman', 'Lainnya'].includes(cat));
 
@@ -3044,7 +3087,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({ initialTab = 'penjuala
         basePeriodTrxs.forEach(t => {
           const trxIsPpn = isPpnTransaction(t);
           t.items.forEach(item => {
-            const medInfo = medicines.find(m => m.id === item.medicineId || m.name === item.medicineName);
+            const medInfo = findMedicine(item);
             const cat = medInfo?.category || 'Barang Umum';
             const isNonObatItem = item.itemType === 'non_obat' || nonObatCategories.includes(cat);
 
@@ -3900,7 +3943,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({ initialTab = 'penjuala
                             </thead>
                             <tbody className="divide-y divide-slate-100">
                               {paginatedTrxItems.map((item: any, idx: number) => {
-                                const medInfo = medicines.find(m => m.id === item.medicineId || m.name === item.medicineName);
+                                const medInfo = findMedicine(item);
                                 const itemIsPpn = getItemIsPpn(item, selectedTrxDetail, medInfo);
                                 const itemDpp = Math.round(item.subtotal / (1 + (item.ppnRate || 11) / 100));
                                 const itemPpnVal = itemIsPpn ? item.subtotal - itemDpp : 0;
